@@ -5,7 +5,7 @@ include $(THEOS)/makefiles/common.mk
 
 LIBRARY_NAME = AutoTFT
 AutoTFT_FILES = Tweak.mm
-AutoTFT_CFLAGS = -fobjc-arc -std=c++17 -F$(THEOS_PROJECT_DIR)/libs -Wno-deprecated-declarations
+AutoTFT_CFLAGS = -fobjc-arc -std=c++17 -fno-modules -fno-cxx-modules -Wno-incomplete-umbrella -F$(THEOS_PROJECT_DIR)/libs -Wno-deprecated-declarations
 AutoTFT_CCFLAGS = -std=c++17
 AutoTFT_LDFLAGS = -F$(THEOS_PROJECT_DIR)/libs -framework opencv2 -framework Accelerate -lc++
 AutoTFT_FRAMEWORKS = UIKit Metal QuartzCore Vision CoreGraphics Foundation
