@@ -30,10 +30,14 @@ jobs:
 
       - name: Kiểm tra dylib
         run: |
-          otool -L .theos/obj/AutoTFT.dylib
-          lipo -info .theos/obj/AutoTFT.dylib
+          F=$(find .theos/obj -name AutoTFT.dylib | head -n 1)
+          echo "Found: $F"
+          mkdir -p out
+          cp "$F" out/AutoTFT.dylib
+          otool -L out/AutoTFT.dylib
+          lipo -info out/AutoTFT.dylib
 
       - uses: actions/upload-artifact@v4
         with:
           name: AutoTFT-dylib
-          path: .theos/obj/AutoTFT.dylib
+          path: out/AutoTFT.dylib
