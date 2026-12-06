@@ -10,7 +10,11 @@
 #include <map>
 #include <string>
 #include <vector>
-
+extern "C" {
+int _swift_FORCE_LOAD_$_swiftCompatibility50 = 0;
+int _swift_FORCE_LOAD_$_swiftCompatibility51 = 0;
+int _swift_FORCE_LOAD_$_swiftCompatibilityDynamicReplacements = 0;
+}
 // ---------- private API ----------
 @interface UITouch (P)
 - (void)setWindow:(UIWindow *)w; - (void)setView:(UIView *)v; - (void)setTapCount:(NSUInteger)c;
