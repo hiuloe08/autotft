@@ -5,7 +5,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
@@ -37,7 +37,15 @@ jobs:
           ls; lipo -info opencv2.framework/opencv2 || true
 
       - name: Build
-        run: cd "$PROJ" && make 2>&1 | tee build.log
+        shell: bash
+        run: |
+          set -o pipefail
+          cd "$PROJ"
+          if ! make 2>&1 | tee build.log; then
+            echo "=================== CÁC DÒNG LỖI ==================="
+            grep -n -B2 -A6 "error" build.log | head -n 80
+            exit 1
+          fi
 
       - name: Kiểm tra dylib
         run: |
