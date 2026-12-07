@@ -1,0 +1,77 @@
+name: Build AutoTFT dylib
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tìm thư mục dự án
+        run: |
+          # Dùng được cả khi đẩy cả thư mục lên, lẫn khi chỉ tải lên 1 file AutoTFT_iOS.zip
+          if [ -f Makefile ]; then P=.
+          else
+            unzip -q AutoTFT_iOS.zip
+            P=$(dirname "$(find . -name Makefile -not -path './.git/*' | head -n 1)")
+          fi
+          echo "PROJ=$P" >> $GITHUB_ENV
+          echo "Dự án: $P"; ls "$P"
+
+      - name: Cài Theos và ldid
+        run: |
+          brew install ldid
+          git clone --recursive https://github.com/theos/theos.git $HOME/theos
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+
+      - name: Tải OpenCV bản iOS
+        run: |
+          cd "$PROJ"; mkdir -p libs && cd libs
+          curl -fL -o cv.zip https://github.com/opencv/opencv/releases/download/4.10.0/opencv-4.10.0-ios-framework.zip
+          unzip -q cv.zip
+          FW=$(find . -type d -name "opencv2.framework" | head -n 1)
+          echo "Found: $FW"
+          [ "$FW" != "./opencv2.framework" ] && mv "$FW" ./opencv2.framework || true
+          ls; lipo -info opencv2.framework/opencv2 || true
+
+      - name: Điền máy chủ key (nếu đã đặt secret AT_LIC_SERVER / AT_LIC_SECRET)
+        env:
+          SRV: ${{ secrets.AT_LIC_SERVER }}
+          SEC: ${{ secrets.AT_LIC_SECRET }}
+        run: |
+          cd "$PROJ"
+          if [ -n "$SRV" ]; then sed -i '' "s|https://autotft.example.workers.dev|$SRV|" license_config.h; fi
+          if [ -n "$SEC" ]; then sed -i '' "s|DOI-CHUOI-NAY-TRUNG-VOI-SECRET-TREN-SERVER|$SEC|" license_config.h; fi
+          grep -c "example.workers.dev" license_config.h || true
+
+      - name: Build
+        shell: bash
+        run: |
+          set -o pipefail
+          cd "$PROJ"
+          if ! make 2>&1 | tee build.log; then
+            echo "=================== CÁC DÒNG LỖI ==================="
+            grep -n -B2 -A6 "error" build.log | head -n 80
+            exit 1
+          fi
+
+      - name: Kiểm tra dylib
+        run: |
+          cd "$PROJ"
+          D=$(find .theos -name AutoTFT.dylib | head -n 1)
+          echo "Dylib: $D"; mkdir -p out && cp "$D" out/AutoTFT.dylib
+          otool -L out/AutoTFT.dylib
+          lipo -info out/AutoTFT.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoTFT-dylib
+          path: ${{ env.PROJ }}/out/AutoTFT.dylib
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: ${{ env.PROJ }}/build.log
