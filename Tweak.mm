@@ -771,6 +771,7 @@ static void gbApplyScale(void) {
     gbTryMode(0, want);
 }
 static void gbApplyBuf(void) { gbFindRV(); if (gbML) gbML.maximumDrawableCount = gbBuf2 ? 2 : 3; }     // 2 bộ đệm: ít RAM và độ trễ hơn
+static void SaveSoon(void);   // khai báo trước, định nghĩa ở dưới
 static void gbApplyAll(void) { gbApplyFps(); gbApplyScale(); gbApplyBuf(); }
 static int gbScaleGen = 0;
 static void gbScaleSoon(void) { int g = ++gbScaleGen; dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (g == gbScaleGen) gbApplyScale(); }); }
