@@ -10,10 +10,14 @@
 #import <objc/runtime.h>
 #import <CommonCrypto/CommonHMAC.h>
 #import <ImageIO/ImageIO.h>
+#import <atomic>
+#import <malloc/malloc.h>
+#import <mach/mach.h>
 #import "license_config.h"
 #include <map>
 #include <string>
 #include <vector>
+#include <algorithm>
 
 // OpenCV 4.10 iOS có kèm object Swift; định nghĩa sẵn các symbol này để linker không đòi thư viện swiftCompatibility
 extern "C" {
@@ -45,6 +49,18 @@ static BOOL gEconomy = NO;
 static BOOL gAI = NO; static double gAIRisk = 0;                 // gAIRisk: -1 an toàn ... +1 liều
 static CGRect gStageROI, gLevelROI, gHpROI;                      // vùng đọc vòng (3-2), cấp, máu (tỉ lệ 0..1)
 static UILabel *gAILabel;
+static BOOL gAISell = NO, gAIDry = YES, gAIAuto = NO;            // tự bán tướng không cần / chế độ thử (chưa bán thật) / tự chọn đội hình
+static volatile BOOL gSellNow = NO, gProbeBench = NO, gSellDue = NO;
+static NSArray *gBenchPts; static CGRect gUnitNameROI; static CGPoint gSellPt;   // 9 ô kho, vùng tên tướng ở bảng thông tin, nút bán
+static NSString *gAIComp = @"";
+static NSString *gMetaInfo = @""; static double gMetaLast = 0; static NSArray *gBoardPts;      // thông tin đồng bộ MetaTFT, thời điểm đồng bộ, ô trên bàn cờ để đọc đội hình (mặc định trống)
+// tối ưu game (tích hợp từ GameBoost)
+static int gbFps = 0; static double gbScale = 1.0; static BOOL gbAdaptive = NO, gbAwake = YES, gbClean = YES, gbShowFps = NO;
+static std::atomic<uint64_t> gbFrames(0); static int gbFpsNow = 0;
+static BOOL gbDRS = NO, gbBuf2 = NO, gbDim = NO; static volatile BOOL gbProbing = NO;
+static UILabel *gTitleL, *gbStatusL;
+static NSString *gGrabWhy = @"";                                  // lý do không đọc được màn hình (hiện tự động trong menu)
+static NSMutableArray<NSDictionary *> *gComps;
 static NSMutableDictionary *gCfg;
 static NSString *gSeason = @"19";
 // Nhận diện nút làm mới: tìm ảnh nút (reroll_btn.png) trong vùng tìm kiếm, bấm đúng vị trí tìm thấy
@@ -198,6 +214,14 @@ static void loadConfig(void) {
     for (NSString *k in aiDef) if (!c[k]) c[k] = aiDef[k];        // vùng mặc định ước chừng, cần chỉnh theo máy (xem README)
     gStageROI = R(c[@"stageROI"]); gLevelROI = R(c[@"levelROI"]); gHpROI = R(c[@"hpROI"]);
     gAI = [c[@"ai"] boolValue]; gAIRisk = [c[@"aiRisk"] doubleValue];
+    NSMutableArray *bp = [NSMutableArray array]; for (int i = 0; i < 9; i++) [bp addObject:@[@(0.16 + i * 0.073), @0.78]];
+    NSDictionary *sellDef = @{ @"benchPts": bp, @"unitNameROI": @[@0.60, @0.16, @0.20, @0.06], @"sellPt": @[@0.92, @0.55] };
+    for (NSString *k in sellDef) if (!c[k]) c[k] = sellDef[k];       // toạ độ mặc định ước chừng: dùng Dò kho để kiểm tra và chỉnh trong config.json
+    gBenchPts = c[@"benchPts"]; gUnitNameROI = R(c[@"unitNameROI"]); gSellPt = CGPointMake([c[@"sellPt"][0] doubleValue], [c[@"sellPt"][1] doubleValue]);
+    gBoardPts = [c[@"boardPts"] isKindOfClass:NSArray.class] ? c[@"boardPts"] : @[];
+    gbFps = [c[@"gbFps"] intValue]; gbScale = c[@"gbScale"] ? MAX(0.5, MIN(1.0, [c[@"gbScale"] doubleValue])) : 1.0;
+    gbAdaptive = [c[@"gbAdaptive"] boolValue]; gbAwake = c[@"gbAwake"] ? [c[@"gbAwake"] boolValue] : YES; gbClean = c[@"gbClean"] ? [c[@"gbClean"] boolValue] : YES; gbShowFps = [c[@"gbShowFps"] boolValue]; gbDRS = [c[@"gbDRS"] boolValue]; gbBuf2 = [c[@"gbBuf2"] boolValue]; gbDim = [c[@"gbDim"] boolValue];
+    gAISell = [c[@"aiSell"] boolValue]; gAIDry = c[@"aiSellDry"] ? [c[@"aiSellDry"] boolValue] : YES; gAIAuto = [c[@"aiAuto"] boolValue];
 }
 
 // ---------- chụp frame Metal ----------
@@ -206,6 +230,7 @@ static NSObject *gLock; static volatile BOOL gCapWanted = YES, gFlipped = NO;
 static IMP gOrigNext;
 
 static id swz_nextDrawable(CAMetalLayer *self, SEL _cmd) {
+    gbFrames.fetch_add(1, std::memory_order_relaxed);                // đếm khung hình thật của game
     // framebufferOnly=NO làm game chậm hơn: chỉ bật khi tool cần đọc màn hình (đang lăn/mua/thu thập hoặc menu đang mở)
     if (gCapWanted) { if (self.framebufferOnly) { self.framebufferOnly = NO; gFlipped = YES; } }
     else if (gFlipped && !self.framebufferOnly) { self.framebufferOnly = YES; gFlipped = NO; }
@@ -218,15 +243,25 @@ static id swz_nextDrawable(CAMetalLayer *self, SEL _cmd) {
 // Lấy vùng chữ nhật (tỉ lệ 0..1) ra cv::Mat BGR
 static bool grab(CGRect n, cv::Mat &out) {
     id<MTLTexture> t; @synchronized (gLock) { t = gPrev ?: gCur; }
-    if (!t || t.storageMode == MTLStorageModePrivate) return false;
+    if (!t) { gGrabWhy = @"chưa có khung hình (menu đang thu gọn hoặc game chưa vẽ)"; return false; }
     MTLPixelFormat pf = t.pixelFormat;
-    if (pf != MTLPixelFormatBGRA8Unorm && pf != MTLPixelFormatBGRA8Unorm_sRGB && pf != MTLPixelFormatRGBA8Unorm && pf != MTLPixelFormatRGBA8Unorm_sRGB) return false;
-    if (t.framebufferOnly) return false;           // texture chỉ để hiển thị: getBytes sẽ ném lỗi
+    if (pf != MTLPixelFormatBGRA8Unorm && pf != MTLPixelFormatBGRA8Unorm_sRGB && pf != MTLPixelFormatRGBA8Unorm && pf != MTLPixelFormatRGBA8Unorm_sRGB) { gGrabWhy = @"định dạng ảnh game không hỗ trợ"; return false; }
+    if (t.framebufferOnly) { gGrabWhy = @"game đang ở chế độ chỉ hiển thị (chờ vài giây rồi thử lại)"; return false; }   // getBytes/blit sẽ lỗi
     NSUInteger W = t.width, H = t.height;
     NSUInteger x = n.origin.x * W, y = n.origin.y * H, w = n.size.width * W, h = n.size.height * H;
     if (!w || !h || x + w > W || y + h > H) return false;
     cv::Mat px((int)h, (int)w, CV_8UC4);
-    [t getBytes:px.data bytesPerRow:px.step[0] fromRegion:MTLRegionMake2D(x, y, w, h) mipmapLevel:0];
+    if (t.storageMode == MTLStorageModePrivate) {                                  // texture riêng tư: sao chép sang buffer chung rồi đọc
+        static id<MTLCommandQueue> q; static id<MTLDevice> dv; if (!q || dv != t.device) { dv = t.device; q = [dv newCommandQueue]; }
+        NSUInteger bpr = w * 4; id<MTLBuffer> buf = [dv newBufferWithLength:bpr * h options:MTLResourceStorageModeShared];
+        if (!buf || !q) { gGrabWhy = @"không tạo được bộ đệm sao chép"; return false; }
+        id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        [be copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0 destinationBytesPerRow:bpr destinationBytesPerImage:bpr * h];
+        [be endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { gGrabWhy = @"game không cho sao chép khung hình"; return false; }
+        memcpy(px.data, buf.contents, bpr * h);
+    } else [t getBytes:px.data bytesPerRow:px.step[0] fromRegion:MTLRegionMake2D(x, y, w, h) mipmapLevel:0];
+    gGrabWhy = @"";
     bool rgba = (t.pixelFormat == MTLPixelFormatRGBA8Unorm || t.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB);
     cv::cvtColor(px, out, rgba ? cv::COLOR_RGBA2BGR : cv::COLOR_BGRA2BGR);
     return !out.empty();
@@ -503,15 +538,126 @@ static void AILog(void) {                                      // ghi mỗi khi 
     NSString *ln = [NSString stringWithFormat:@"%.0f,%d-%d,%d,%d,%d,%.2f,%d,%d,%d\n", NSDate.date.timeIntervalSince1970, gStageMaj, gStageMin, gLevel, gHp, (int)gGold, gAIp, gAIFloor, (int)gRolls, (int)gBuys];
     NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:p]; [h seekToEndOfFile]; [h writeData:[ln dataUsingEncoding:NSUTF8StringEncoding]]; [h closeFile];
 }
+static void saveConfig(void); static void ReloadPage(NSInteger k); static void Toast(NSString *m);
+static std::map<std::string, int> gOwned;                      // số bản đã mua (ước lượng, giảm khi bán)
+static void AIToast(NSString *m) { dispatch_async(dispatch_get_main_queue(), ^{ Toast(m); }); }
+// Chọn đội hình hợp nhất trong danh sách Mẫu (comps.json): nhiều tướng đã mua trùng + điểm meta tuỳ chọn (winRate 0..1, avgPlace) + giữ đội đang chơi
+static void fetchMeta(void (^done)(NSString *msg));
+static void MetaStats(NSArray<NSDictionary *> *cs, double *m, double *sd, NSString *key) {   // trung bình và độ lệch chuẩn của một chỉ số meta trên mọi đội hình
+    double sum = 0, sq = 0; int n = 0; for (NSDictionary *c in cs) if (c[key]) { double v = [c[key] doubleValue]; sum += v; sq += v * v; n++; }
+    *m = n ? sum / n : 0; *sd = n > 1 ? sqrt(MAX(1e-9, sq / n - *m * *m)) : 1;
+}
+// Chọn đội hình: điểm meta MetaTFT (hạng trung bình thấp + tỉ lệ thắng cao, chuẩn hoá z-score) + số tướng đang có trùng với đội đó + giữ đội đang chơi
+static void AIPickComp(void) {
+    NSArray<NSDictionary *> *comps = [gComps copy]; if (!gAIAuto || !comps.count) return;   // bản sao: luồng chính có thể nạp lại comps.json
+    if (NSDate.date.timeIntervalSince1970 - gMetaLast > 6 * 3600) { gMetaLast = NSDate.date.timeIntervalSince1970; dispatch_async(dispatch_get_main_queue(), ^{ fetchMeta(^(NSString *m) { Toast(m); }); }); }   // meta cũ hơn 6 giờ: tự đồng bộ
+    double ma, sa, mw, sw; MetaStats(comps, &ma, &sa, @"avgPlace"); MetaStats(comps, &mw, &sw, @"winRate");
+    double metaW = gStageMaj <= 2 ? 1.5 : 1.0;                 // đầu game chưa có tướng nên tin meta nhiều hơn
+    NSDictionary *best = nil; double bs = -1e9;
+    for (NSDictionary *c in comps) {
+        NSArray *ch = c[@"champions"]; if (ch.count < 3) continue;
+        double have = 0; for (NSString *n in ch) { auto it = gOwned.find(n.UTF8String); int k = it == gOwned.end() ? 0 : it->second; if (k > 0) have += 0.5 + MIN(k, 3) / 3.0 * 0.5; }
+        double sc = 10.0 * have / ch.count;
+        if (c[@"avgPlace"]) sc += metaW * 1.2 * (ma - [c[@"avgPlace"] doubleValue]) / sa;
+        if (c[@"winRate"]) sc += metaW * 0.6 * ([c[@"winRate"] doubleValue] - mw) / sw;
+        if ([c[@"name"] isEqualToString:gAIComp]) sc += gStageMaj >= 4 ? 6.0 : 1.5;   // sang chặng 4 thì ít đổi hơn
+        if (sc > bs) { bs = sc; best = c; }
+    }
+    if (!best || [best[@"name"] isEqualToString:gAIComp]) return;
+    NSArray *ch = [best[@"champions"] copy]; NSString *nm = best[@"name"]; gAIComp = nm;
+    dispatch_async(dispatch_get_main_queue(), ^{ gChamps = ch; gScanGen++; saveConfig(); ReloadPage(1); Toast([NSString stringWithFormat:@"AI chọn đội hình: %@", nm]); });
+}
+// Chạm từng ô kho, đọc tên trên bảng thông tin, bán tướng không nằm trong danh sách mua. probeOnly: chỉ đọc và báo, không bán.
+static void AISellSweep(BOOL probeOnly) {
+    if (!probeOnly && gChamps.count < 3) { AIToast(@"Chọn ít nhất 3 tướng cần mua trước khi bán"); return; }
+    BOOL dry = probeOnly || gAIDry; NSMutableArray *seen = [NSMutableArray array], *sell = [NSMutableArray array]; NSString *prev = nil;
+    NSUInteger benchN = MIN(gBenchPts.count, (NSUInteger)9); NSArray *allPts = [[gBenchPts subarrayWithRange:NSMakeRange(0, benchN)] arrayByAddingObjectsFromArray:gBoardPts ?: @[]];
+    for (NSUInteger i = 0; i < allPts.count; i++) {
+        NSArray *pt = allPts[i]; BOOL isBench = i < benchN; tapNorm(CGPointMake([pt[0] doubleValue], [pt[1] doubleValue])); usleep(350000);
+        NSString *nm = champFromText(hudText(gUnitNameROI, 3, NO)); if (!nm) nm = champFromText(hudText(gUnitNameROI, 4, YES));
+        if (!nm || [nm isEqualToString:prev]) { [seen addObject:@"-"]; continue; }   // ô trống / không đọc được / bảng cũ còn đó: không bán
+        prev = nm; [seen addObject:nm];
+        { int &k = gOwned[nm.UTF8String]; if (k < 1) k = 1; }                       // đã thấy tướng này trên bàn/kho: tính là đang có
+        if (!isBench || [gChamps containsObject:nm]) continue;                       // tướng trên bàn cờ hoặc tướng cần: giữ
+        [sell addObject:nm];
+        if (dry) continue;
+        tapNorm(gSellPt); usleep(300000);
+        auto it = gOwned.find(nm.UTF8String); if (it != gOwned.end() && it->second > 0) it->second--;
+    }
+    AIPickComp();                                                                    // có thêm tướng thấy được: chọn lại đội hình
+    if (probeOnly) AIToast([@"Kho: " stringByAppendingString:[seen componentsJoinedByString:@", "]]);
+    else if (!sell.count) AIToast(@"Kho không có tướng thừa");
+    else AIToast([NSString stringWithFormat:@"%@ %lu: %@", dry ? @"Sẽ bán (chế độ thử)" : @"Đã bán", (unsigned long)sell.count, [sell componentsJoinedByString:@", "]]);
+}
+struct OcrBox { std::string text; CGRect box; };                // box tỉ lệ 0..1, gốc trái-trên
+static std::vector<OcrBox> ocrFrame(const cv::Mat &m) {         // đọc toàn bộ chữ trên khung hình kèm vị trí
+    __block std::vector<OcrBox> out; if (m.empty()) return out;
+    cv::Mat rgba; cv::cvtColor(m, rgba, cv::COLOR_BGR2RGBA);
+    NSData *d = [NSData dataWithBytes:rgba.data length:rgba.total() * 4];
+    CGDataProviderRef dp = CGDataProviderCreateWithCFData((__bridge CFDataRef)d); CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGImageRef img = CGImageCreate(rgba.cols, rgba.rows, 8, 32, rgba.step[0], cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrderDefault, dp, NULL, false, kCGRenderingIntentDefault);
+    VNRecognizeTextRequest *rq = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *r, NSError *e) {
+        for (VNRecognizedTextObservation *o in r.results) {
+            NSString *t = [o topCandidates:1].firstObject.string; if (!t.length) continue; CGRect bb = o.boundingBox;
+            out.push_back({ std::string(t.UTF8String), CGRectMake(bb.origin.x, 1 - bb.origin.y - bb.size.height, bb.size.width, bb.size.height) });
+        }
+    }];
+    rq.recognitionLevel = VNRequestTextRecognitionLevelFast; rq.usesLanguageCorrection = NO; rq.minimumTextHeight = 0.012;
+    [[[VNImageRequestHandler alloc] initWithCGImage:img options:@{}] performRequests:@[rq] error:nil];
+    CGImageRelease(img); CGColorSpaceRelease(cs); CGDataProviderRelease(dp);
+    return out;
+}
+static CGRect padRect(CGRect b, double dx, double dy) { return CGRectIntersection(CGRectInset(b, -dx, -dy), CGRectMake(0, 0, 1, 1)); }
+static BOOL gHudStageOK = NO, gHudLvOK = NO, gHudHpOK = NO; static double gAINextFull = 0;
+static void AIApplyStage(int a, int b) {
+    if (a == gStageMaj && b == gStageMin) return;
+    if (a < gStageMaj) { gOwned.clear(); gAIComp = @""; gHp = -1; gLevel = 0; }   // quay về chặng đầu = ván mới
+    gStageMaj = a; gStageMin = b; gBuysAtStage = gBuys; gAIp = AIWinEstimate(); gAIFloor = AIFloorCalc(); AILog(); AIPickComp(); gSellDue = gAISell && a >= 2;
+}
+// Tự tìm vòng đấu, cấp, máu trên toàn khung hình: không cần bấm Dò, không phụ thuộc toạ độ cố định
+static void AIAutoHud(void) {
+    cv::Mat m; gHudStageOK = gHudLvOK = gHudHpOK = NO; if (!grab(CGRectMake(0, 0, 1, 1), m)) return;
+    std::vector<OcrBox> bx = ocrFrame(m);
+    static NSRegularExpression *rs, *rl;
+    if (!rs) { rs = [NSRegularExpression regularExpressionWithPattern:@"^\\s*([1-9])\\s*[-–—~:.]\\s*([1-7])\\s*$" options:0 error:nil]; rl = [NSRegularExpression regularExpressionWithPattern:@"(?i)(cấp|cap|lv|lvl|level)\\.?\\s*([0-9]{1,2})" options:0 error:nil]; }
+    struct Num { int v; CGRect b; }; std::vector<Num> nums;
+    for (auto &o : bx) {
+        NSString *t = [NSString stringWithUTF8String:o.text.c_str()]; if (!t) continue; CGRect b = o.box; NSRange all = NSMakeRange(0, t.length);
+        int a, c;
+        if (b.origin.y < 0.2 && [rs firstMatchInString:t options:0 range:all] && parseStage(t, &a, &c)) { gStageROI = padRect(b, 0.01, 0.006); AIApplyStage(a, c); gHudStageOK = YES; continue; }
+        NSTextCheckingResult *mm = [rl firstMatchInString:t options:0 range:all];
+        if (mm) { int v = [t substringWithRange:[mm rangeAtIndex:2]].intValue; if (v >= 1 && v <= 10) { gLevel = v; gLevelROI = padRect(b, 0.01, 0.006); gHudLvOK = YES; } continue; }
+        if (b.origin.x > 0.86 && b.origin.y > 0.08 && b.origin.y < 0.92) {                    // danh sách người chơi bên phải: các số 0..100
+            NSString *tr = [t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            NSString *dg = [[tr componentsSeparatedByCharactersInSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet] componentsJoinedByString:@""];
+            if (dg.length && dg.length <= 3 && [dg isEqualToString:tr] && dg.intValue <= 100) nums.push_back({dg.intValue, b});
+        }
+    }
+    if (nums.size() >= 3) {                                     // máu của mình: không lớn hơn máu đã biết, hàng sáng/nổi bật nhất
+        int bi = -1; double bs = 1e9;
+        for (size_t i = 0; i < nums.size(); i++) {
+            if (gHp >= 0 && nums[i].v > gHp) continue;
+            CGRect rr = CGRectMake(MAX(0.0, nums[i].b.origin.x - 0.09), nums[i].b.origin.y, 0.09 + nums[i].b.size.width, nums[i].b.size.height);
+            cv::Rect px((int)(rr.origin.x * m.cols), (int)(rr.origin.y * m.rows), (int)(rr.size.width * m.cols), (int)(rr.size.height * m.rows));
+            px &= cv::Rect(0, 0, m.cols, m.rows); double br = 0; if (px.area() > 0) { cv::Mat g; cv::cvtColor(m(px), g, cv::COLOR_BGR2GRAY); br = cv::mean(g)[0]; }
+            double sc = (gHp >= 0 ? (gHp - nums[i].v) : 0) - br / 255.0 * 3.0;
+            if (sc < bs) { bs = sc; bi = (int)i; }
+        }
+        if (bi >= 0) { gHp = nums[bi].v; gHpROI = padRect(nums[bi].b, 0.01, 0.006); gHudHpOK = YES; }
+    }
+}
 static void AISense(void) {                                    // đọc HUD mỗi ~1.5 giây (OCR khá tốn nên không đọc mỗi vòng quét)
     if (now_() < gAINextSense) return; gAINextSense = now_() + 1.5;
-    int a, b;
-    if (parseStage(hudText(gStageROI, 3, NO), &a, &b) && (a != gStageMaj || b != gStageMin)) { gStageMaj = a; gStageMin = b; gBuysAtStage = gBuys; gAIp = AIWinEstimate(); gAIFloor = AIFloorCalc(); AILog(); }
-    int lv = firstInt(hudText(gLevelROI, 3, NO), 1, 10); if (lv > 0) gLevel = lv;
-    int hp = firstInt(hudText(gHpROI, 3, NO), 0, 100); if (hp >= 0) gHp = hp;
+    if (now_() >= gAINextFull) { gAINextFull = now_() + 3.0; AIAutoHud(); }     // đọc toàn khung hình mỗi 3 giây
+    int a, b;                                                                      // dự phòng: nếu quét toàn khung hình không thấy thì đọc vùng cố định
+    if (!gHudStageOK && parseStage(hudText(gStageROI, 3, NO), &a, &b)) AIApplyStage(a, b);
+    if (!gHudLvOK) { int lv = firstInt(hudText(gLevelROI, 3, NO), 1, 10); if (lv > 0) gLevel = lv; }
+    if (!gHudHpOK) { int hp = firstInt(hudText(gHpROI, 3, NO), 0, 100); if (hp >= 0) gHp = hp; }
     gAIp = AIWinEstimate(); gAIFloor = AIFloorCalc();
     gAIInfo = gStageMaj ? [NSString stringWithFormat:@"Vòng %d-%d · Cấp %@ · Máu %@ · Thắng ước lượng %@ · Giữ ≥ %d vàng", gStageMaj, gStageMin, gLevel > 0 ? @(gLevel).stringValue : @"?", gHp >= 0 ? @(gHp).stringValue : @"?", gAIp >= 0 ? [NSString stringWithFormat:@"~%.0f%%", gAIp * 100] : @"?", gAIFloor]
-                        : @"Chưa đọc được vòng đấu: đang dùng mốc vàng thủ công. Bấm Dò HUD để kiểm tra vùng đọc.";
+                        : [NSString stringWithFormat:@"AI đang tự tìm vòng đấu, cấp và máu trên màn hình... (đang dùng mốc vàng thủ công) %@", gGrabWhy.length ? [@"Lỗi đọc màn hình: " stringByAppendingString:gGrabWhy] : @""];
+    if (gAIComp.length) gAIInfo = [gAIInfo stringByAppendingFormat:@" · Đội hình: %@", gAIComp];
+    if (gMetaInfo.length) gAIInfo = [gAIInfo stringByAppendingFormat:@"\n%@", gMetaInfo];
 }
 static NSString *AIProbe(void) {                               // đọc thử một lần và lưu ảnh từng vùng để chỉnh toạ độ
     struct { CGRect r; const char *n; } z[3] = { {gStageROI, "hud_stage"}, {gLevelROI, "hud_level"}, {gHpROI, "hud_hp"} };
@@ -519,6 +665,170 @@ static NSString *AIProbe(void) {                               // đọc thử m
     int a = 0, b = 0; BOOL st = parseStage(hudText(gStageROI, 3, NO), &a, &b);
     int lv = firstInt(hudText(gLevelROI, 3, NO), 1, 10), hp = firstInt(hudText(gHpROI, 3, NO), 0, 100), g = readGold();
     return [NSString stringWithFormat:@"Vòng %@ · Cấp %@ · Máu %@ · Vàng %@", st ? [NSString stringWithFormat:@"%d-%d", a, b] : @"?", lv > 0 ? @(lv).stringValue : @"?", hp >= 0 ? @(hp).stringValue : @"?", g == 999 ? @"?" : @(g).stringValue];
+}
+
+
+// ---------- Tối ưu game (tích hợp từ GameBoost, bản mạnh) ----------
+// Không phụ thuộc engine: tự tìm khung vẽ của game theo CAMetalLayer (Unity, Unreal... đều được), thử từng cách đổi độ phân giải và tự hoàn tác nếu hình đen hoặc đứng.
+static void UpdateCap(void);
+static char kGbOurs, kGbReq, kGbReqR;
+typedef struct { float minimum, maximum, preferred; } GbRange;                        // cùng bố cục CAFrameRateRange
+static NSHashTable<CADisplayLink *> *gbLinks; static IMP gbOrigSetFps, gbOrigMake, gbOrigRange;
+static UIView *gbRV; static CAMetalLayer *gbML; static NSString *gbRVName = @"", *gbScaleMsg = @"";
+static int gbMode = 0;                                                                // 0 chưa thử, 1 contentScaleFactor, 2 drawableSize, -1 game không cho đổi an toàn
+static CGFloat gbBaseCSF = 0; static CGSize gbBaseDrawable; static BOOL gbCsfActive = NO;
+static double gbDrsScale = 1.0; static CGFloat gbBrightSaved = -1;
+static int gbHist[120], gbHistN = 0, gbHistI = 0;
+static std::map<Class, IMP> gbCsfOrig;
+static int gbThermal(void) {
+    switch (NSProcessInfo.processInfo.thermalState) { case NSProcessInfoThermalStateFair: return 1; case NSProcessInfoThermalStateSerious: return 2; case NSProcessInfoThermalStateCritical: return 3; default: return 0; }
+}
+static int gbEffFps(void) { int f = gbFps; if (!gbAdaptive) return f; int t = gbThermal(); if (t >= 2) return 30; if (t == 1 && (f == 0 || f > 60)) return 60; return f; }
+static double gbEffScale(void) {
+    double v = gbDRS ? MIN(gbScale, gbDrsScale) : gbScale;
+    if (gbAdaptive) { int t = gbThermal(); if (t >= 3) v = MIN(v, 0.70); else if (t == 2) v = MIN(v, 0.85); }
+    return v;
+}
+static NSInteger gbClamp(NSInteger v) { NSInteger mx = UIScreen.mainScreen.maximumFramesPerSecond; return v > mx ? mx : v; }
+// --- FPS: cả preferredFramesPerSecond lẫn preferredFrameRateRange (iOS 15+) ---
+static void gb_setFps(CADisplayLink *self, SEL _cmd, NSInteger v) {
+    if (!objc_getAssociatedObject(self, &kGbOurs)) {
+        @synchronized (gbLinks) { [gbLinks addObject:self]; }
+        objc_setAssociatedObject(self, &kGbReq, @(v), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        int e = gbEffFps(); if (e > 0) v = gbClamp(e);
+    }
+    ((void (*)(id, SEL, NSInteger))gbOrigSetFps)(self, _cmd, v);
+}
+static void gb_setRange(CADisplayLink *self, SEL _cmd, GbRange r) {
+    @synchronized (gbLinks) { [gbLinks addObject:self]; }
+    objc_setAssociatedObject(self, &kGbReqR, [NSValue valueWithBytes:&r objCType:@encode(GbRange)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    int e = gbEffFps(); if (e > 0) r.minimum = r.maximum = r.preferred = (float)gbClamp(e);
+    ((void (*)(id, SEL, GbRange))gbOrigRange)(self, _cmd, r);
+}
+static id gb_makeLink(id self, SEL _cmd, id target, SEL sel) {
+    CADisplayLink *l = ((id (*)(id, SEL, id, SEL))gbOrigMake)(self, _cmd, target, sel);
+    if (l) { @synchronized (gbLinks) { [gbLinks addObject:l]; } int e = gbEffFps(); if (e > 0 && gbOrigSetFps) ((void (*)(id, SEL, NSInteger))gbOrigSetFps)(l, @selector(setPreferredFramesPerSecond:), gbClamp(e)); }
+    return l;
+}
+static void gbApplyFps(void) {
+    NSArray *all; @synchronized (gbLinks) { all = gbLinks.allObjects; } int e = gbEffFps();
+    for (CADisplayLink *l in all) {
+        if (gbOrigSetFps) { NSInteger req = [objc_getAssociatedObject(l, &kGbReq) integerValue]; ((void (*)(id, SEL, NSInteger))gbOrigSetFps)(l, @selector(setPreferredFramesPerSecond:), e > 0 ? gbClamp(e) : req); }
+        if (gbOrigRange) {
+            GbRange r = {0, 0, 0}; NSValue *rv = objc_getAssociatedObject(l, &kGbReqR);
+            if (e > 0) r.minimum = r.maximum = r.preferred = (float)gbClamp(e); else if (rv) [rv getValue:&r]; else continue;
+            ((void (*)(id, SEL, GbRange))gbOrigRange)(l, @selector(setPreferredFrameRateRange:), r);
+        }
+    }
+}
+// --- Độ phân giải: tìm khung vẽ theo CAMetalLayer, thử contentScaleFactor rồi drawableSize, kiểm tra sức khoẻ khung hình ---
+static void gb_setCSF(UIView *self, SEL _cmd, CGFloat v) {
+    IMP o = nil; for (Class c = object_getClass(self); c && !o; c = class_getSuperclass(c)) { auto it = gbCsfOrig.find(c); if (it != gbCsfOrig.end()) o = it->second; }
+    if (!o) return;
+    if (self == gbRV && gbCsfActive) { gbBaseCSF = v; v = MAX(1.0, v * gbEffScale()); }   // engine đặt hệ số mới: nhân thêm hệ số của mình
+    ((void (*)(id, SEL, CGFloat))o)(self, _cmd, v);
+}
+static void gbInstallCSF(Class c) {
+    if (gbCsfOrig.count(c)) return; SEL sel = @selector(setContentScaleFactor:); Method m = class_getInstanceMethod(c, sel); if (!m) return;
+    IMP orig = method_getImplementation(m);
+    if (class_addMethod(c, sel, (IMP)gb_setCSF, method_getTypeEncoding(m))) gbCsfOrig[c] = orig;     // lớp con chưa có bản riêng: chỉ thêm cho lớp đó, không đụng UIView
+    else gbCsfOrig[c] = method_setImplementation(class_getInstanceMethod(c, sel), (IMP)gb_setCSF);
+}
+static void gbWalk(UIView *v, UIView **best, CGFloat *ba) {
+    if ([v.layer isKindOfClass:CAMetalLayer.class]) { CGFloat a = v.bounds.size.width * v.bounds.size.height; if (a > *ba) { *ba = a; *best = v; } }
+    for (UIView *x in v.subviews) gbWalk(x, best, ba);
+}
+static void gbFindRV(void) {
+    if (gbRV && gbRV.window) return;
+    UIView *best = nil; CGFloat ba = 0; for (UIWindow *w in UIApplication.sharedApplication.windows) gbWalk(w, &best, &ba);
+    if (!best) return;
+    gbRV = best; gbML = (CAMetalLayer *)best.layer; gbRVName = NSStringFromClass(object_getClass(best));
+    gbBaseCSF = best.contentScaleFactor; gbBaseDrawable = gbML.drawableSize; gbInstallCSF(object_getClass(best));
+}
+static void gbSet(int mode, double sc) {
+    if (mode == 1) { gbCsfActive = YES; [gbRV setContentScaleFactor:gbBaseCSF]; }              // đi qua hook nên tự nhân hệ số
+    else { gbCsfActive = NO; gbML.drawableSize = CGSizeMake(round(gbBaseDrawable.width * sc / 2) * 2, round(gbBaseDrawable.height * sc / 2) * 2); }
+}
+static void gbRevert(int mode) { if (mode == 1) { gbCsfActive = NO; [gbRV setContentScaleFactor:gbBaseCSF]; } else gbML.drawableSize = gbBaseDrawable; }
+static BOOL gbHealthy(uint64_t f0) {                                                          // khung hình vẫn chạy và không bị đen/đứng
+    if (gbFrames.load() - f0 < 5) return NO;
+    cv::Mat m; if (grab(CGRectMake(0.3, 0.3, 0.4, 0.4), m)) { cv::Scalar mn, sd; cv::meanStdDev(m, mn, sd); if (mn[0] + mn[1] + mn[2] < 6 && sd[0] + sd[1] + sd[2] < 3) return NO; }
+    return YES;
+}
+static void gbTryMode(int i, double want) {
+    if (i >= 2) { gbMode = -1; gbProbing = NO; gbScaleMsg = @"game không cho đổi độ phân giải an toàn (đã tự hoàn tác)"; return; }
+    int m = i + 1; gbProbing = YES; UpdateCap(); uint64_t f0 = gbFrames.load(); gbSet(m, want);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (gbHealthy(f0)) { gbMode = m; gbProbing = NO; gbScaleMsg = [NSString stringWithFormat:@"đổi độ phân giải hoạt động (cách %d)", m]; }
+        else { gbRevert(m); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ gbTryMode(i + 1, want); }); }
+    });
+}
+static void gbApplyScale(void) {
+    if (gbProbing || gbMode == -1) return;
+    double want = gbEffScale(); if (want >= 0.999 && gbMode == 0) return;
+    gbFindRV(); if (!gbRV || !gbML) { gbScaleMsg = @"chưa thấy khung vẽ của game"; return; }
+    if (gbMode > 0) { gbSet(gbMode, want); return; }
+    gbTryMode(0, want);
+}
+static void gbApplyBuf(void) { gbFindRV(); if (gbML) gbML.maximumDrawableCount = gbBuf2 ? 2 : 3; }     // 2 bộ đệm: ít RAM và độ trễ hơn
+static void gbApplyAll(void) { gbApplyFps(); gbApplyScale(); gbApplyBuf(); }
+static int gbScaleGen = 0;
+static void gbScaleSoon(void) { int g = ++gbScaleGen; dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (g == gbScaleGen) gbApplyScale(); }); }
+// --- Bộ nhớ ---
+static uint64_t gbFootprint(void) { task_vm_info_data_t i; mach_msg_type_number_t c = TASK_VM_INFO_COUNT; return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&i, &c) == KERN_SUCCESS ? i.phys_footprint : 0; }
+static uint64_t gbCleanMem(void) { uint64_t a = gbFootprint(); [NSURLCache.sharedURLCache removeAllCachedResponses]; malloc_zone_pressure_relief(NULL, 0); uint64_t b = gbFootprint(); return a > b ? a - b : 0; }
+static uint64_t gbDeepClean(void) {                              // thử nghiệm: báo cho game biết thiếu bộ nhớ để nó tự xả cache (có thể giật nhẹ khi tải lại)
+    uint64_t a = gbFootprint(); gbCleanMem(); id<UIApplicationDelegate> d = UIApplication.sharedApplication.delegate;
+    if ([d respondsToSelector:@selector(applicationDidReceiveMemoryWarning:)]) [d applicationDidReceiveMemoryWarning:UIApplication.sharedApplication];
+    uint64_t b = gbFootprint(); return a > b ? a - b : 0;
+}
+// --- Chế độ nhanh ---
+static void gbPreset(int k) {
+    switch (k) {
+        case 0: gbFps = 0;  gbScale = 1.0;  gbDRS = NO;  gbDim = NO; gbAdaptive = NO; break;      // Mượt
+        case 1: gbFps = 60; gbScale = 0.85; gbDRS = YES; gbDim = NO; gbAdaptive = YES; break;     // Cân bằng
+        case 2: gbFps = 30; gbScale = 0.75; gbDRS = YES; gbDim = YES; gbAdaptive = YES; break;    // Tiết kiệm
+        default: gbFps = 30; gbScale = 0.70; gbDRS = YES; gbDim = YES; gbAdaptive = YES; gbBuf2 = YES; gbClean = YES; gbAwake = YES; break;   // AFK siêu nhẹ
+    }
+    gbDrsScale = 1.0; gbApplyAll(); SaveSoon();
+}
+// --- Vòng 0.5 giây ---
+static void gbTickCore(void) {
+    static double lastT = 0, lastChange = 0; static uint64_t lastN = 0; static int cnt = 0;
+    double t = now_(); uint64_t n = gbFrames.load();
+    if (lastT == 0) { lastT = t; lastN = n; }
+    else if (t - lastT >= 0.4) { gbFpsNow = (int)lround((double)(n - lastN) / (t - lastT)); lastT = t; lastN = n; gbHist[gbHistI] = gbFpsNow; gbHistI = (gbHistI + 1) % 120; if (gbHistN < 120) gbHistN++; }
+    if (gbAwake) UIApplication.sharedApplication.idleTimerDisabled = YES;
+    if (gbClean && ++cnt >= 90) { cnt = 0; gbCleanMem(); }
+    BOOL wantDim = gbDim && (gBuyOn || gRollOn);                    // bot đang chạy: hạ độ sáng màn hình để bớt nóng và hao pin
+    if (wantDim && gbBrightSaved < 0) { gbBrightSaved = UIScreen.mainScreen.brightness; UIScreen.mainScreen.brightness = MIN(gbBrightSaved, 0.25); }
+    else if (!wantDim && gbBrightSaved >= 0) { UIScreen.mainScreen.brightness = gbBrightSaved; gbBrightSaved = -1; }
+    // DRS: tự cân độ phân giải theo FPS đo được (mục tiêu = FPS ổn định cao nhất trong 60 giây gần đây)
+    if (!gbDRS) { gbDrsScale = 1.0; }
+    else if (gbMode > 0 && gbHistN >= 24 && !gbProbing) {
+        std::vector<int> v(gbHist, gbHist + gbHistN); std::sort(v.begin(), v.end()); double target = v[(size_t)(v.size() * 0.9)]; if (gbFps > 0) target = MIN(target, (double)gbFps);
+        double cur = 0; for (int k = 0; k < 6; k++) cur += gbHist[(gbHistI - 1 - k + 240) % 120]; cur /= 6;
+        if (cur >= 15 && t - lastChange > 4) {
+            if (cur < target * 0.88 && gbDrsScale > 0.6) { gbDrsScale = MAX(0.6, gbDrsScale - 0.05); lastChange = t; gbApplyScale(); }
+            else if (cur >= target * 0.97 && gbDrsScale < gbScale && t - lastChange > 12) { gbDrsScale = MIN(gbScale, gbDrsScale + 0.05); lastChange = t; gbApplyScale(); }
+        }
+    }
+}
+static NSString *gbStatusText(void) {
+    NSArray *th = @[@"bình thường", @"hơi nóng", @"nóng", @"rất nóng"];
+    return [NSString stringWithFormat:@"FPS %d · RAM %.0f MB · Máy %@\nÁp dụng: %@ FPS, độ phân giải %.0f%%\nKhung vẽ: %@ · %@", gbFpsNow, gbFootprint() / 1048576.0, th[gbThermal()],
+            gbEffFps() > 0 ? @(gbEffFps()).stringValue : @"theo game", gbEffScale() * 100, gbRVName.length ? gbRVName : @"chưa thấy", gbScaleMsg.length ? gbScaleMsg : @"chưa thử đổi độ phân giải"];
+}
+static void gbInstall(void) {
+    gbLinks = [NSHashTable weakObjectsHashTable];
+    Method m = class_getInstanceMethod(CADisplayLink.class, @selector(setPreferredFramesPerSecond:)); if (m) gbOrigSetFps = method_setImplementation(m, (IMP)gb_setFps);
+    Method mr = class_getInstanceMethod(CADisplayLink.class, @selector(setPreferredFrameRateRange:)); if (mr) gbOrigRange = method_setImplementation(mr, (IMP)gb_setRange);
+    Method mk = class_getClassMethod(CADisplayLink.class, @selector(displayLinkWithTarget:selector:)); if (mk && gbOrigSetFps) gbOrigMake = method_setImplementation(mk, (IMP)gb_makeLink);
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { gbApplyAll(); }];
+    [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { gbCleanMem(); }];
+    [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { if (gbBrightSaved >= 0) { UIScreen.mainScreen.brightness = gbBrightSaved; gbBrightSaved = -1; } }];   // thoát game thì trả lại độ sáng
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ gbApplyAll(); });   // engine tạo khung vẽ muộn
 }
 
 // Trả về số ô vừa click
@@ -545,7 +855,7 @@ static int scanAndBuy(void) {
         }
         if (ok) {
             tapNorm(CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)));
-            gBusyUntil[i] = now_() + 0.4; bought++; gBuys++;
+            gBusyUntil[i] = now_() + 0.4; bought++; gBuys++; if (bn) gOwned[bn.UTF8String]++;
             NSLog(@"[AutoTFT] buy %@ slot %zu score %.2f", bn, i, best);
         }
     }
@@ -588,11 +898,14 @@ static void loop(void) {
     while (1) {
         if (gLicOK && gLicExp > 0 && gLicExp < (long long)NSDate.date.timeIntervalSince1970) gLicOK = NO;   // hết hạn giữa chừng
         if (!gLicOK) { usleep(300000); continue; }                                   // chưa có key hợp lệ thì không làm gì
+        if (gSellNow || gProbeBench) { BOOL pr = gProbeBench; gSellNow = NO; gProbeBench = NO; @autoreleasepool { AISellSweep(pr); } continue; }   // chạy ở luồng nền vì tap giả dùng dispatch_sync lên main
         if (gCollect) { @autoreleasepool { collectScan(); } }
         BOOL active = gBuyOn || gRollOn;
         if (!active || (!gChamps.count && !gCollect)) { usleep(gCollect ? 250000 : 100000); continue; }
         BOOL acted = NO;
         @autoreleasepool {
+            if (gAI) AISense();
+            if (gSellDue && gAISell) { gSellDue = NO; AISellSweep(NO); acted = YES; }
             if (gBuyOn && scanAndBuy() > 0) acted = YES;
             if (gRollOn && now_() >= gNextReroll) {
                 bool pending = false; for (int i = 0; i < 5; i++) if (now_() < gBusyUntil[i]) pending = true;
@@ -618,12 +931,12 @@ static void loop(void) {
 }
 
 // ---------- lưu config / dữ liệu đội hình ----------
-static NSMutableArray<NSDictionary *> *gComps;
+
 static void saveConfig(void) {
     if (!gCfg) return;
     gCfg[@"champions"] = gChamps ?: @[];
     gCfg[@"threshold"] = @(gThreshold); gCfg[@"sleep"] = @(gSleep); gCfg[@"rerollCooldown"] = @(gRerollCD);
-    gCfg[@"economy"] = @(gEconomy); gCfg[@"minGold"] = @(gMinGold); gCfg[@"season"] = gSeason; gCfg[@"rerollDetect"] = @(gRerollDetect); gCfg[@"matchName"] = @(gMatchName); gCfg[@"ai"] = @(gAI); gCfg[@"aiRisk"] = @(gAIRisk);
+    gCfg[@"economy"] = @(gEconomy); gCfg[@"minGold"] = @(gMinGold); gCfg[@"season"] = gSeason; gCfg[@"rerollDetect"] = @(gRerollDetect); gCfg[@"matchName"] = @(gMatchName); gCfg[@"ai"] = @(gAI); gCfg[@"aiRisk"] = @(gAIRisk); gCfg[@"aiSell"] = @(gAISell); gCfg[@"aiSellDry"] = @(gAIDry); gCfg[@"aiAuto"] = @(gAIAuto); gCfg[@"gbFps"] = @(gbFps); gCfg[@"gbScale"] = @(gbScale); gCfg[@"gbAdaptive"] = @(gbAdaptive); gCfg[@"gbAwake"] = @(gbAwake); gCfg[@"gbClean"] = @(gbClean); gCfg[@"gbShowFps"] = @(gbShowFps); gCfg[@"gbDRS"] = @(gbDRS); gCfg[@"gbBuf2"] = @(gbBuf2); gCfg[@"gbDim"] = @(gbDim);
     [[NSJSONSerialization dataWithJSONObject:gCfg options:NSJSONWritingPrettyPrinted error:nil] writeToFile:[dir() stringByAppendingPathComponent:@"config.json"] atomically:YES];
 }
 static int gSaveGen = 0;
@@ -655,6 +968,73 @@ static void fetchComps(void (^done)(NSString *msg)) {
             if (![j isKindOfClass:NSArray.class] || ![(NSArray *)j count]) { done(@"Tải lỗi hoặc sai định dạng"); return; }
             [d writeToFile:[dir() stringByAppendingPathComponent:@"comps.json"] atomically:YES];
             loadComps(); done([NSString stringWithFormat:@"Đã cập nhật %lu đội hình", (unsigned long)gComps.count]);
+        });
+    }] resume];
+}
+// ---------- Đồng bộ meta từ MetaTFT ----------
+static NSDictionary<NSString *, NSNumber *> *CostMap(NSString *season);
+static NSString *MetaNorm(NSString *s) { return [[[s lowercaseString] componentsSeparatedByCharactersInSet:NSCharacterSet.alphanumericCharacterSet.invertedSet] componentsJoinedByString:@""]; }
+static id MetaFind(NSDictionary *d, NSArray<NSString *> *keys) {
+    for (NSDictionary *src in @[d, d[@"overall"] ?: @{}, d[@"stats"] ?: @{}]) { if (![src isKindOfClass:NSDictionary.class]) continue; for (NSString *k in keys) if (src[k] && src[k] != NSNull.null) return src[k]; }
+    return nil;
+}
+static NSArray<NSString *> *MetaUnits(id u, NSDictionary<NSString *, NSString *> *norm) {
+    NSMutableArray *raw = [NSMutableArray array];
+    if ([u isKindOfClass:NSString.class]) { for (NSString *p in [u componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@",;| \n"]]) if (p.length) [raw addObject:p]; }
+    else if ([u isKindOfClass:NSArray.class]) for (id e in u) {
+        if ([e isKindOfClass:NSString.class]) [raw addObject:e];
+        else if ([e isKindOfClass:NSDictionary.class]) for (NSString *k in @[@"name", @"id", @"unit", @"character_id", @"apiName", @"unitId"]) if ([e[k] isKindOfClass:NSString.class]) { [raw addObject:e[k]]; break; }
+    }
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *r0 in raw) {
+        NSString *r = r0; NSRange us = [r rangeOfString:@"_"]; if ([r.uppercaseString hasPrefix:@"TFT"] && us.location != NSNotFound) r = [r substringFromIndex:us.location + 1];   // TFT16_Ahri -> Ahri
+        NSString *nm = norm[MetaNorm(r)]; if (nm && ![out containsObject:nm]) [out addObject:nm];
+    }
+    return out;
+}
+static void MetaCollect(id node, NSDictionary<NSString *, NSString *> *norm, NSMutableArray *out, int depth) {
+    if (depth > 9) return;
+    if ([node isKindOfClass:NSDictionary.class]) {
+        NSDictionary *d = node; id u = d[@"units"] ?: d[@"champions"] ?: d[@"units_string"] ?: d[@"unit_string"];
+        NSArray *units = u ? MetaUnits(u, norm) : nil;
+        if (units.count >= 3) {
+            NSMutableDictionary *c = [NSMutableDictionary dictionary]; c[@"champions"] = units;
+            id nm = MetaFind(d, @[@"name_string", @"name", @"comp_name", @"title", @"label"]);
+            if ([nm isKindOfClass:NSArray.class]) nm = [(NSArray *)nm componentsJoinedByString:@" "];
+            c[@"name"] = [nm isKindOfClass:NSString.class] && [(NSString *)nm length] ? nm : [NSString stringWithFormat:@"%@ · %@", units[0], units[1]];
+            id av = MetaFind(d, @[@"avg_placement", @"avgPlacement", @"avg", @"avg_place", @"avgPlace", @"placement"]); if ([av respondsToSelector:@selector(doubleValue)] && [av doubleValue] > 0) c[@"avgPlace"] = @([av doubleValue]);
+            id wr = MetaFind(d, @[@"win_rate", @"winRate", @"top1", @"first_place_rate"]); if ([wr respondsToSelector:@selector(doubleValue)]) { double w = [wr doubleValue]; if (w > 1) w /= 100; if (w > 0) c[@"winRate"] = @(w); }
+            id pr = MetaFind(d, @[@"pick_rate", @"pickRate", @"play_rate"]); if ([pr respondsToSelector:@selector(doubleValue)]) c[@"pickRate"] = @([pr doubleValue]);
+            [out addObject:c]; return;
+        }
+        for (id v in d.allValues) MetaCollect(v, norm, out, depth + 1);
+    } else if ([node isKindOfClass:NSArray.class]) for (id v in node) MetaCollect(v, norm, out, depth + 1);
+}
+// Tải meta từ MetaTFT (mặc định: api-hc.metatft.com comps_data, đổi được bằng "metaURL" trong config.json), ghi thành comps.json kèm hạng trung bình và tỉ lệ thắng
+static void fetchMeta(void (^done)(NSString *msg)) {
+    NSString *u = gCfg[@"metaURL"]; if (![u isKindOfClass:NSString.class] || !u.length) u = @"https://api-hc.metatft.com/tft-comps-api/comps_data?queue=1100";
+    NSURL *url = [NSURL URLWithString:u]; if (!url) { done(@"metaURL không hợp lệ"); return; }
+    NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:25];
+    [rq setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    [[NSURLSession.sharedSession dataTaskWithRequest:rq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        NSMutableArray *out = [NSMutableArray array]; id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+        if (j) {
+            NSMutableDictionary *norm = [NSMutableDictionary dictionary]; for (NSString *n in CostMap(gSeason).allKeys) norm[MetaNorm(n)] = n;
+            MetaCollect(j, norm, out, 0);
+        }
+        NSMutableSet *seen = [NSMutableSet set]; NSMutableArray *uniq = [NSMutableArray array];
+        for (NSDictionary *c in out) { NSString *k = [[(NSArray *)c[@"champions"] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]; if (![seen containsObject:k]) { [seen addObject:k]; [uniq addObject:c]; } }
+        [uniq sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [(a[@"avgPlace"] ?: @9) compare:(b[@"avgPlace"] ?: @9)]; }];
+        if (uniq.count > 40) [uniq removeObjectsInRange:NSMakeRange(40, uniq.count - 40)];
+        if (d) [d writeToFile:[dir() stringByAppendingPathComponent:@"meta_raw.json"] atomically:YES];      // bản gốc để kiểm tra khi đọc sai
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (e || !d) { done([@"Không tải được MetaTFT: " stringByAppendingString:e.localizedDescription ?: @"không có dữ liệu"]); return; }
+            if (!uniq.count) { done(@"Tải được nhưng không đọc ra đội hình nào (xem meta_raw.json trong Documents/AutoTFT, gửi file đó để chỉnh bộ đọc)"); return; }
+            [[NSJSONSerialization dataWithJSONObject:uniq options:NSJSONWritingPrettyPrinted error:nil] writeToFile:[dir() stringByAppendingPathComponent:@"comps.json"] atomically:YES];
+            loadComps(); gMetaLast = NSDate.date.timeIntervalSince1970;
+            NSDateFormatter *f = [NSDateFormatter new]; f.dateFormat = @"HH:mm dd/MM";
+            gMetaInfo = [NSString stringWithFormat:@"MetaTFT: %lu đội hình · cập nhật %@", (unsigned long)uniq.count, [f stringFromDate:NSDate.date]];
+            gScanGen++; done([NSString stringWithFormat:@"Đã đồng bộ MetaTFT: %lu đội hình", (unsigned long)uniq.count]);
         });
     }] resume];
 }
@@ -1172,10 +1552,20 @@ static UIView *BuildPage(NSInteger i) {
         gAILabel = L(gAI ? (gAIInfo.length ? gAIInfo : @"Đang đọc...") : @"AI đang tắt", 10, HEX(0x8b94a7), UIFontWeightRegular); gAILabel.numberOfLines = 3; [ac addArrangedSubview:gAILabel];
         UIStackView *ab = HStack(6);
         [ab addArrangedSubview:Pill(@"🔍 Dò HUD", HEX(0x4ad6b0), ^{ Toast(AIProbe()); })]; [ab addArrangedSubview:[UIView new]]; [ac addArrangedSubview:ab];
+        UIStackView *ab2 = HStack(6);
+        [ab2 addArrangedSubview:Pill(@"📦 Dò kho", HEX(0x4ad6b0), ^{ gProbeBench = YES; Toast(@"Đang dò kho..."); })];
+        [ab2 addArrangedSubview:Pill(@"🗑 Quét & bán", HEX(0xe24b4a), ^{ gSellNow = YES; Toast(gAIDry ? @"Đang quét (chế độ thử)..." : @"Đang quét và bán..."); })];
+        [ab2 addArrangedSubview:[UIView new]]; [ac addArrangedSubview:ab2];
+        UIStackView *ab3 = HStack(6);
+        [ab3 addArrangedSubview:Pill(@"📈 Đồng bộ MetaTFT", HEX(0xe8b84a), ^{ Toast(@"Đang tải MetaTFT..."); fetchMeta(^(NSString *m) { Toast(m); ReloadPage(1); }); })];
+        [ab3 addArrangedSubview:[UIView new]]; [ac addArrangedSubview:ab3];
         return PageWith(@[
             RowSwitch(@"AI xoay thông minh", @"Tự chọn mốc vàng giữ lại theo vòng, máu và ước lượng tỉ lệ thắng", gAI, ^(BOOL on) { gAI = on; gAINextSense = 0; saveConfig(); }),
             RowSlider(@"Phong cách AI (-1 an toàn, +1 liều)", -1, 1, gAIRisk, @"%.1f", ^(float v) { gAIRisk = v; SaveSoon(); }),
             Card(ac),
+            RowSwitch(@"AI tự chọn đội hình", @"Chọn đội hình hợp nhất trong tab Mẫu theo tướng đã mua, rồi tự đưa tướng cần vào danh sách mua", gAIAuto, ^(BOOL on) { gAIAuto = on; saveConfig(); }),
+            RowSwitch(@"AI tự bán tướng không cần", @"Mỗi vòng mới chạm từng ô kho, đọc tên và bán tướng không nằm trong danh sách mua", gAISell, ^(BOOL on) { gAISell = on; saveConfig(); }),
+            RowSwitch(@"Chế độ thử (chưa bán thật)", @"Chỉ báo tướng sẽ bán, chưa bán. Tắt sau khi Dò kho đọc đúng tên.", gAIDry, ^(BOOL on) { gAIDry = on; saveConfig(); }),
             RowSwitch(@"Tự Lăn", @"Tự lăn cửa hàng liên tục", gRollOn, ^(BOOL on) { gRollOn = on; }),
             RowSwitch(@"Nhận diện nút làm mới", @"Tự tìm nút trên màn hình, không thấy nút thì không lăn", gRerollDetect, ^(BOOL on) { gRerollDetect = on; gRerollHave = NO; gRerollNextFind = 0; saveConfig(); }),
             Card(rc),
@@ -1198,7 +1588,35 @@ static UIView *BuildPage(NSInteger i) {
     [ct addArrangedSubview:L(@"Thông tin liên hệ", 13, HEX(0xf2f2f2), UIFontWeightMedium)];
     [ct addArrangedSubview:ContactRow(@"Telegram", @"@spernew", ^{ OpenURL(@"tg://resolve?domain=spernew", @"https://t.me/spernew"); })];
     [ct addArrangedSubview:ContactRow(@"Zalo", @"0817058375", ^{ OpenURL(@"https://zalo.me/0817058375", nil); })];
-    return PageWith(@[Card(c), Card(ct)]);
+    UIStackView *go = VStack(6);
+    [go addArrangedSubview:L(@"Tối ưu game", 13, HEX(0xf2f2f2), UIFontWeightMedium)];
+    [go addArrangedSubview:L(@"Chế độ nhanh", 10, HEX(0x8b94a7), UIFontWeightRegular)];
+    UIStackView *pr = HStack(6);
+    NSArray *pn = @[@"Mượt", @"Cân bằng", @"Tiết kiệm", @"AFK nhẹ"];
+    for (int k = 0; k < 4; k++) [pr addArrangedSubview:Chip(pn[k], 1 + (k % 4), NO, ^{ gbPreset(k); Toast([NSString stringWithFormat:@"Đã áp dụng: %@", pn[k]]); ReloadPage(3); })];
+    [pr addArrangedSubview:[UIView new]]; [go addArrangedSubview:pr];
+    [go addArrangedSubview:L(@"FPS mục tiêu (ép cho vòng vẽ của game)", 10, HEX(0x8b94a7), UIFontWeightRegular)];
+    UIStackView *fr = HStack(6); NSInteger mxfps = UIScreen.mainScreen.maximumFramesPerSecond;
+    for (NSNumber *n in @[@0, @30, @60, @90, @120]) {
+        int fv = n.intValue; if (fv > mxfps) continue;
+        [fr addArrangedSubview:Chip(fv ? @(fv).stringValue : @"Game", 2, gbFps == fv, ^{ gbFps = fv; gbApplyFps(); SaveSoon(); ReloadPage(3); })];
+    }
+    [fr addArrangedSubview:[UIView new]]; [go addArrangedSubview:fr];
+    gbStatusL = L(gbStatusText(), 10, HEX(0x8b94a7), UIFontWeightRegular); gbStatusL.numberOfLines = 4; [go addArrangedSubview:gbStatusL];
+    UIStackView *cb = HStack(6);
+    [cb addArrangedSubview:Pill(@"🧹 Dọn bộ nhớ", HEX(0x4ad6b0), ^{ uint64_t f = gbCleanMem(); Toast([NSString stringWithFormat:@"Đã giải phóng ~%.0f MB", f / 1048576.0]); })];
+    [cb addArrangedSubview:Pill(@"🧨 Dọn sâu (thử nghiệm)", HEX(0xe24b4a), ^{ uint64_t f = gbDeepClean(); Toast([NSString stringWithFormat:@"Dọn sâu ~%.0f MB, game có thể giật nhẹ khi tải lại", f / 1048576.0]); })];
+    [cb addArrangedSubview:[UIView new]]; [go addArrangedSubview:cb];
+    return PageWith(@[Card(go),
+        RowSlider(@"Độ phân giải tối đa (%)", 50, 100, gbScale * 100, @"%.0f", ^(float v) { gbScale = round(v / 5) * 5 / 100.0; gbDrsScale = MIN(gbDrsScale, 1.0); SaveSoon(); gbScaleSoon(); }),
+        RowSwitch(@"Tự cân độ phân giải theo FPS (DRS)", @"Tụt FPS thì hạ độ phân giải từng bước, ổn định thì tăng lại. Hạ thấp quá làm tool đọc chữ kém chính xác", gbDRS, ^(BOOL on) { gbDRS = on; gbDrsScale = 1.0; gbApplyScale(); SaveSoon(); }),
+        RowSwitch(@"Tự giảm khi máy nóng", @"Máy nóng: hạ về 30 FPS và giảm độ phân giải để khỏi giật", gbAdaptive, ^(BOOL on) { gbAdaptive = on; gbApplyAll(); SaveSoon(); }),
+        RowSwitch(@"Giảm bộ đệm khung hình (2)", @"Ít RAM và ít trễ hơn; máy yếu có thể giật hơn thì tắt", gbBuf2, ^(BOOL on) { gbBuf2 = on; gbApplyBuf(); SaveSoon(); }),
+        RowSwitch(@"Hạ độ sáng khi bot chạy", @"Tự về độ sáng cũ khi tắt bot hoặc thoát game", gbDim, ^(BOOL on) { gbDim = on; SaveSoon(); }),
+        RowSwitch(@"Giữ màn hình sáng", nil, gbAwake, ^(BOOL on) { gbAwake = on; if (!on) UIApplication.sharedApplication.idleTimerDisabled = NO; SaveSoon(); }),
+        RowSwitch(@"Tự dọn bộ nhớ", @"45 giây một lần và khi hệ thống cảnh báo", gbClean, ^(BOOL on) { gbClean = on; SaveSoon(); }),
+        RowSwitch(@"Hiện FPS trên tiêu đề", nil, gbShowFps, ^(BOOL on) { gbShowFps = on; SaveSoon(); }),
+        Card(c), Card(ct)]);
 }
 
 // ---------- màn hình nhập key (phủ lên menu cho tới khi key hợp lệ) ----------
@@ -1265,7 +1683,7 @@ static void ReloadPage(NSInteger k) {                          // chỉ dựng l
     if (k < 0 || k > 3 || gRlPending[k]) return; gRlPending[k] = YES;
     dispatch_async(dispatch_get_main_queue(), ^{ gRlPending[k] = NO; ReloadNow(k); });
 }
-static void UpdateCap(void) { gCapWanted = gBuyOn || gRollOn || gCollect || (gPanel && !gPanel.hidden); }   // chỉ bật chụp khung hình khi cần
+static void UpdateCap(void) { gCapWanted = gBuyOn || gRollOn || gCollect || gbProbing || (gPanel && !gPanel.hidden); }   // chỉ bật chụp khung hình khi cần
 static void Reload(void) {
     for (NSInteger k = 0; k < 4; k++) {
         UIView *old = gPages[k]; CGPoint off = CGPointZero;
@@ -1320,7 +1738,7 @@ static CGPoint sStartOrigin, sStartScreen;
     gHeader = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kW, 34)];
     [gHeader addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(pan:)]];
     [gPanel addSubview:gHeader];
-    UILabel *title = L(@"AutoTFT", 14, HEX(0xf2f2f2), UIFontWeightSemibold); title.frame = CGRectMake(36, 7, 98, 20); [gHeader addSubview:title];
+    UILabel *title = L(@"AutoTFT", 14, HEX(0xf2f2f2), UIFontWeightSemibold); gTitleL = title; title.adjustsFontSizeToFitWidth = YES; title.minimumScaleFactor = 0.7; title.frame = CGRectMake(36, 7, 98, 20); [gHeader addSubview:title];
     UIImage *logo = TplImage(@"_logo");
     if (logo) {
         UIImageView *lv = [[UIImageView alloc] initWithImage:logo]; lv.frame = CGRectMake(10, 6, 22, 22); lv.contentMode = UIViewContentModeScaleAspectFill;
@@ -1362,8 +1780,10 @@ static CGPoint sStartOrigin, sStartScreen;
 
     gOverlay.hidden = NO;       // không makeKey để không cướp focus của game
     [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
-        UpdateCap();
-        if (gPanel.hidden) return;                                                  // đang thu gọn thì khỏi cập nhật nhãn
+        UpdateCap(); gbTickCore();
+        if (gTitleL) { NSString *tt = gbShowFps ? [NSString stringWithFormat:@"AutoTFT %dfps", gbFpsNow] : @"AutoTFT"; if (![gTitleL.text isEqualToString:tt]) gTitleL.text = tt; }
+        if (gPanel.hidden) return;
+        if (gbStatusL) { NSString *st = gbStatusText(); if (![gbStatusL.text isEqualToString:st]) gbStatusL.text = st; }                                                  // đang thu gọn thì khỏi cập nhật nhãn
         NSString *a = gGold >= 0 ? [NSString stringWithFormat:@"Vàng: %d", gGold] : @"Vàng: --", *b = [NSString stringWithFormat:@"Lăn: %d", gRolls], *c = [NSString stringWithFormat:@"Mua: %d", gBuys];
         if (![gChipGold.text isEqualToString:a]) gChipGold.text = a;
         if (![gChipRoll.text isEqualToString:b]) gChipRoll.text = b;
@@ -1375,7 +1795,7 @@ static CGPoint sStartOrigin, sStartScreen;
 
 __attribute__((constructor)) static void init(void) {
     gLock = [NSObject new];
-    cv::setNumThreads(1);                       // OpenCV không chiếm hết nhân CPU của game
+    cv::setNumThreads(1); gbInstall();                       // OpenCV không chiếm hết nhân CPU của game
     Method m = class_getInstanceMethod(CAMetalLayer.class, @selector(nextDrawable));
     if (m) gOrigNext = method_setImplementation(m, (IMP)swz_nextDrawable);   // không có Metal thì thôi, không văng
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
