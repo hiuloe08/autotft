@@ -6,7 +6,6 @@ on:
 jobs:
   build:
     runs-on: macos-latest
-    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -18,13 +17,8 @@ jobs:
             unzip -q AutoTFT_iOS.zip
             P=$(dirname "$(find . -name Makefile -not -path './.git/*' | head -n 1)")
           fi
-          # Nếu có Tweak.mm riêng ở thư mục gốc thì dùng nó thay bản trong zip
-          if [ "$P" != "." ] && [ -f Tweak.mm ]; then cp -f Tweak.mm "$P/Tweak.mm"; echo "Đã dùng Tweak.mm ở thư mục gốc"; fi
           echo "PROJ=$P" >> $GITHUB_ENV
           echo "Dự án: $P"; ls "$P"
-
-      - name: Kiểm tra bản sửa SaveSoon
-        run: grep -n "static void SaveSoon" "$PROJ/Tweak.mm"
 
       - name: Cài Theos và ldid
         run: |
