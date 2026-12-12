@@ -19,8 +19,6 @@
 #include <vector>
 #include <algorithm>
 
-static void SaveSoon(void);   // khai báo trước: được gọi ở trên chỗ định nghĩa
-
 // OpenCV 4.10 iOS có kèm object Swift; định nghĩa sẵn các symbol này để linker không đòi thư viện swiftCompatibility
 extern "C" {
 int _swift_FORCE_LOAD_$_swiftCompatibility50 = 0;
@@ -56,8 +54,17 @@ static volatile BOOL gSellNow = NO, gProbeBench = NO, gSellDue = NO;
 static NSArray *gBenchPts; static CGRect gUnitNameROI; static CGPoint gSellPt;   // 9 ô kho, vùng tên tướng ở bảng thông tin, nút bán
 static NSString *gAIComp = @"";
 static NSString *gMetaInfo = @""; static double gMetaLast = 0; static NSArray *gBoardPts;      // thông tin đồng bộ MetaTFT, thời điểm đồng bộ, ô trên bàn cờ để đọc đội hình (mặc định trống)
+// AI Coach: quét bàn đối thủ khi spectate để ước lượng tranh tướng và đưa gợi ý
+static BOOL gCoach = NO; static volatile BOOL gCoachNow = NO;
+static NSArray *gCoachPlayerPts, *gCoachBoardPts;
+static NSMutableDictionary<NSString *, NSMutableArray *> *gOpponentBoards;
+static NSString *gCoachInfo = @"";
+static double gCoachNext = 0;
+static UILabel *gCoachLabel;
+static NSMutableArray<NSString *> *gCoachShop, *gCoachMyBoard;
 // tối ưu game (tích hợp từ GameBoost)
 static int gbFps = 0; static double gbScale = 1.0; static BOOL gbAdaptive = NO, gbAwake = YES, gbClean = YES, gbShowFps = NO;
+static BOOL gbAuto = NO;
 static std::atomic<uint64_t> gbFrames(0); static int gbFpsNow = 0;
 static BOOL gbDRS = NO, gbBuf2 = NO, gbDim = NO; static volatile BOOL gbProbing = NO;
 static UILabel *gTitleL, *gbStatusL;
@@ -170,7 +177,14 @@ static UIImage *TplImage(NSString *n) {
     gImgCache[n] = im; return im;
 }
 
-static CGRect R(NSArray *a) { return CGRectMake([a[0] doubleValue], [a[1] doubleValue], [a[2] doubleValue], [a[3] doubleValue]); }
+static CGRect R(NSArray *a) {
+    if (![a isKindOfClass:NSArray.class] || a.count < 4) return CGRectZero;
+    if (![a[0] respondsToSelector:@selector(doubleValue)] || ![a[1] respondsToSelector:@selector(doubleValue)] ||
+        ![a[2] respondsToSelector:@selector(doubleValue)] || ![a[3] respondsToSelector:@selector(doubleValue)]) return CGRectZero;
+    double x = [a[0] doubleValue], y = [a[1] doubleValue], w = [a[2] doubleValue], h = [a[3] doubleValue];
+    if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h)) return CGRectZero;
+    return CGRectMake(MAX(0.0, x), MAX(0.0, y), MAX(0.0, MIN(1.0 - x, w)), MAX(0.0, MIN(1.0 - y, h)));
+}
 
 // Bố cục thật của TFT mobile (ngang): 5 thẻ ở TRÊN cùng bên phải, nút "Đổi lại" và vàng ở góc dưới bên phải.
 // Toạ độ đo từ ảnh chụp 2048x945, đổi sang tỉ lệ 0..1.
@@ -194,6 +208,11 @@ static void loadConfig(void) {
         [[NSJSONSerialization dataWithJSONObject:def options:NSJSONWritingPrettyPrinted error:nil] writeToFile:p atomically:YES];
     }
     NSMutableDictionary *c = [[NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:p] options:0 error:nil] mutableCopy];
+    if (![c isKindOfClass:NSMutableDictionary.class]) c = [NSMutableDictionary new];
+    NSDictionary *geometry = DefaultGeometry();
+    if (![c[@"slots"] isKindOfClass:NSArray.class] || [(NSArray *)c[@"slots"] count] != 5) c[@"slots"] = geometry[@"slots"];
+    for (NSString *k in @[@"gold", @"rerollROI", @"rerollSearch"]) if (![c[k] isKindOfClass:NSArray.class]) c[k] = geometry[k];
+    if (![c[@"reroll"] isKindOfClass:NSArray.class] || [(NSArray *)c[@"reroll"] count] < 2) c[@"reroll"] = geometry[@"reroll"];
     if (![c[@"layout"] isEqual:kLayout]) {   // config cũ có toạ độ PC: sao lưu rồi thay bằng toạ độ điện thoại
         [fm removeItemAtPath:[p stringByAppendingString:@".old"] error:nil]; [fm copyItemAtPath:p toPath:[p stringByAppendingString:@".old"] error:nil];
         [c addEntriesFromDictionary:DefaultGeometry()];
@@ -206,8 +225,10 @@ static void loadConfig(void) {
     gSlots = sl; gGoldROI = R(c[@"gold"]);
     gRerollPt = CGPointMake([c[@"reroll"][0] doubleValue], [c[@"reroll"][1] doubleValue]);
     gChamps = c[@"champions"] ?: @[];
-    gThreshold = [c[@"threshold"] doubleValue]; gMargin = [c[@"margin"] doubleValue];
-    gSleep = [c[@"sleep"] doubleValue]; gRerollCD = [c[@"rerollCooldown"] doubleValue];
+    gThreshold = c[@"threshold"] ? MAX(0.35, MIN(0.95, [c[@"threshold"] doubleValue])) : 0.65;
+    gMargin = c[@"margin"] ? MAX(0.0, MIN(0.2, [c[@"margin"] doubleValue])) : 0.04;
+    gSleep = c[@"sleep"] ? MAX(0.02, MIN(0.5, [c[@"sleep"] doubleValue])) : 0.05;
+    gRerollCD = c[@"rerollCooldown"] ? MAX(0.1, MIN(2.0, [c[@"rerollCooldown"] doubleValue])) : 0.35;
     gEconomy = [c[@"economy"] boolValue]; gMinGold = [c[@"minGold"] intValue];
     gMatchName = c[@"matchName"] ? [c[@"matchName"] boolValue] : YES;
     gRerollDetect = [c[@"rerollDetect"] boolValue];
@@ -221,8 +242,22 @@ static void loadConfig(void) {
     for (NSString *k in sellDef) if (!c[k]) c[k] = sellDef[k];       // toạ độ mặc định ước chừng: dùng Dò kho để kiểm tra và chỉnh trong config.json
     gBenchPts = c[@"benchPts"]; gUnitNameROI = R(c[@"unitNameROI"]); gSellPt = CGPointMake([c[@"sellPt"][0] doubleValue], [c[@"sellPt"][1] doubleValue]);
     gBoardPts = [c[@"boardPts"] isKindOfClass:NSArray.class] ? c[@"boardPts"] : @[];
+    gCoach = [c[@"aiCoach"] boolValue];
+    NSMutableArray *playerPts = [NSMutableArray array], *coachBoardPts = [NSMutableArray array];
+    for (int i = 0; i < 8; i++) [playerPts addObject:@[@0.955, @(0.105 + i * 0.095)]];
+    for (int r = 0; r < 4; r++) for (int x = 0; x < 7; x++) [coachBoardPts addObject:@[@(0.24 + x * 0.09), @(0.20 + r * 0.16)]];
+    gCoachPlayerPts = [c[@"coachPlayerPts"] isKindOfClass:NSArray.class] ? c[@"coachPlayerPts"] : playerPts;
+    gCoachBoardPts = [c[@"coachBoardPts"] isKindOfClass:NSArray.class] ? c[@"coachBoardPts"] : coachBoardPts;
+    gOpponentBoards = [NSMutableDictionary dictionary];
+    gCoachShop = [NSMutableArray array]; gCoachMyBoard = [NSMutableArray array];
     gbFps = [c[@"gbFps"] intValue]; gbScale = c[@"gbScale"] ? MAX(0.5, MIN(1.0, [c[@"gbScale"] doubleValue])) : 1.0;
-    gbAdaptive = [c[@"gbAdaptive"] boolValue]; gbAwake = c[@"gbAwake"] ? [c[@"gbAwake"] boolValue] : YES; gbClean = c[@"gbClean"] ? [c[@"gbClean"] boolValue] : YES; gbShowFps = [c[@"gbShowFps"] boolValue]; gbDRS = [c[@"gbDRS"] boolValue]; gbBuf2 = [c[@"gbBuf2"] boolValue]; gbDim = [c[@"gbDim"] boolValue];
+    gbAdaptive = c[@"gbAdaptive"] ? [c[@"gbAdaptive"] boolValue] : YES;
+    gbAwake = c[@"gbAwake"] ? [c[@"gbAwake"] boolValue] : YES;
+    gbClean = c[@"gbClean"] ? [c[@"gbClean"] boolValue] : YES;
+    gbShowFps = [c[@"gbShowFps"] boolValue];
+    gbDRS = c[@"gbDRS"] ? [c[@"gbDRS"] boolValue] : YES;
+    gbBuf2 = [c[@"gbBuf2"] boolValue]; gbDim = [c[@"gbDim"] boolValue];
+    gbAuto = c[@"gbAuto"] ? [c[@"gbAuto"] boolValue] : YES;
     gAISell = [c[@"aiSell"] boolValue]; gAIDry = c[@"aiSellDry"] ? [c[@"aiSellDry"] boolValue] : YES; gAIAuto = [c[@"aiAuto"] boolValue];
 }
 
@@ -591,6 +626,98 @@ static void AISellSweep(BOOL probeOnly) {
     else if (!sell.count) AIToast(@"Kho không có tướng thừa");
     else AIToast([NSString stringWithFormat:@"%@ %lu: %@", dry ? @"Sẽ bán (chế độ thử)" : @"Đã bán", (unsigned long)sell.count, [sell componentsJoinedByString:@", "]]);
 }
+static void AICoachReset(void) {
+    [gOpponentBoards removeAllObjects];
+    gCoachInfo = @"AI Coach đang chờ dữ liệu đối thủ.";
+}
+static NSString *AICoachBuild(void) {
+    if (NSDate.date.timeIntervalSince1970 - gMetaLast > 6 * 3600) {
+        gMetaLast = NSDate.date.timeIntervalSince1970;
+        dispatch_async(dispatch_get_main_queue(), ^{ fetchMeta(^(NSString *m) { Toast(m); ReloadPage(0); }); });
+    }
+    NSMutableArray *contested = [NSMutableArray array];
+    NSMutableDictionary *counts = [NSMutableDictionary dictionary];
+    for (NSMutableArray *board in gOpponentBoards.allValues) {
+        for (NSString *nm in board) counts[nm] = @([counts[nm] intValue] + 1);
+    }
+    for (NSString *nm in gChamps) {
+        int n = [counts[nm] intValue];
+        if (n > 0) [contested addObject:[NSString stringWithFormat:@"%@×%d", nm, n]];
+    }
+    NSMutableArray *shopBuys = [NSMutableArray array];
+    for (NSString *nm in gCoachShop) if ([gChamps containsObject:nm] && ![shopBuys containsObject:nm]) [shopBuys addObject:nm];
+    NSInteger myHave = 0;
+    for (NSString *nm in gChamps) if ([gCoachMyBoard containsObject:nm]) myHave++;
+    double compMetaPlace = 99, compWin = -1;
+    for (NSDictionary *c in gComps) if ([c[@"name"] isEqualToString:gAIComp]) {
+        if (c[@"avgPlace"]) compMetaPlace = [c[@"avgPlace"] doubleValue];
+        if (c[@"winRate"]) compWin = [c[@"winRate"] doubleValue];
+    }
+    NSString *result = @"";
+    if (!gOpponentBoards.count) {
+        result = @"Chưa quét được bảng đối thủ. Trong combat, chạm Quét đối thủ để xem từng người.";
+    } else {
+        NSString *boardCount = [NSString stringWithFormat:@"Đã quét %lu bảng", (unsigned long)gOpponentBoards.count];
+        if (contested.count) result = [NSString stringWithFormat:@"%@ · Đang tranh: %@", boardCount, [contested componentsJoinedByString:@", "]];
+        else result = [NSString stringWithFormat:@"%@ · Không thấy tướng mục tiêu bị tranh nhiều", boardCount];
+    }
+    result = [result stringByAppendingFormat:@" · Bài mình: %lu/%lu tướng mục tiêu", (unsigned long)myHave, (unsigned long)gChamps.count];
+    if (gCoachShop.count) result = [result stringByAppendingFormat:@" · Shop: %@", [gCoachShop componentsJoinedByString:@", "]];
+    if (compMetaPlace < 99) result = [result stringByAppendingFormat:@" · Meta: hạng TB %.2f%@", compMetaPlace, compWin >= 0 ? [NSString stringWithFormat:@", thắng %.0f%%", compWin * 100] : @""];
+    NSArray *reasons = [NSMutableArray array];
+    if (shopBuys.count) [reasons addObject:[NSString stringWithFormat:@"Mua ngay: %@", [shopBuys componentsJoinedByString:@", "]]];
+    else [reasons addObject:@"Shop chưa có tướng cốt lõi; giữ vàng và tìm mục tiêu thay thế"];
+    if (gHp >= 0 && gHp <= 25) [reasons addObject:@"Máu thấp: ưu tiên roll vị trí/top4 thay vì giữ econ"];
+    else if (gHp >= 0 && gHp >= 70) [reasons addObject:@"Máu tốt: có thể giữ econ và đi tới chốt 40–50 vàng"];
+    if (gLevel > 0 && gStageMaj <= 3 && gLevel >= 7) [reasons addObject:@"Cấp cao ở đầu trận: cân giữ đội và lên 8 sớm"];
+    if (contested.count) [reasons addObject:@"Ưu tiên tướng thay thế hoặc pivot nếu tranh trên 2+ bảng"];
+    if (gGold >= 0 && gGold <= 20) [reasons addObject:@"Vàng thấp: tránh roll quá sâu, chốt quân/ảnh hưởng ít"];
+    if (!reasons.count) [reasons addObject:@"Tiếp tục chọn tướng mạnh nhất theo đội hình; đặt carry ra sau và đưa tank chắn ô flan"];
+    return [NSString stringWithFormat:@"%@\nGợi ý: %@", result, [reasons componentsJoinedByString:@" · "]];
+}
+static void AICoachScan(BOOL oneShot) {
+    if (!gOpponentBoards) gOpponentBoards = [NSMutableDictionary dictionary];
+    [gCoachShop removeAllObjects]; [gCoachMyBoard removeAllObjects];
+    for (NSUInteger i = 0; i < MIN(gSlots.count, 5u); i++) {
+        NSString *nm = slotName((int)i, gSlots[i].CGRectValue);
+        if (nm && ![gCoachShop containsObject:nm]) [gCoachShop addObject:nm];
+    }
+    for (NSArray *pt in gBoardPts) {
+        tapNorm(CGPointMake([pt[0] doubleValue], [pt[1] doubleValue])); usleep(220000);
+        NSString *nm = champFromText(hudText(gUnitNameROI, 3, NO));
+        if (!nm) nm = champFromText(hudText(gUnitNameROI, 4, YES));
+        if (nm && ![gCoachMyBoard containsObject:nm]) [gCoachMyBoard addObject:nm];
+    }
+    for (NSArray *pt in gBenchPts) {
+        tapNorm(CGPointMake([pt[0] doubleValue], [pt[1] doubleValue])); usleep(220000);
+        NSString *nm = champFromText(hudText(gUnitNameROI, 3, NO));
+        if (!nm) nm = champFromText(hudText(gUnitNameROI, 4, YES));
+        if (nm && ![gCoachMyBoard containsObject:nm]) [gCoachMyBoard addObject:nm];
+    }
+    NSUInteger playerN = MIN(gCoachPlayerPts.count, (NSUInteger)8), boardN = MIN(gCoachBoardPts.count, (NSUInteger)28);
+    for (NSUInteger p = 0; p < playerN; p++) {
+        NSArray *pt = gCoachPlayerPts[p];
+        tapNorm(CGPointMake([pt[0] doubleValue], [pt[1] doubleValue]));
+        usleep(450000);
+        NSMutableArray *seen = [NSMutableArray array];
+        NSString *prev = nil;
+        for (NSUInteger i = 0; i < boardN; i++) {
+            NSArray *bp = gCoachBoardPts[i];
+            tapNorm(CGPointMake([bp[0] doubleValue], [bp[1] doubleValue]));
+            usleep(220000);
+            NSString *nm = champFromText(hudText(gUnitNameROI, 3, NO));
+            if (!nm) nm = champFromText(hudText(gUnitNameROI, 4, YES));
+            if (!nm || [nm isEqualToString:prev]) continue;
+            prev = nm;
+            if (![seen containsObject:nm]) [seen addObject:nm];
+        }
+        if (seen.count) gOpponentBoards[[NSString stringWithFormat:@"Đối thủ %lu", (unsigned long)p + 1]] = seen;
+        if (oneShot && p >= 2) break;
+    }
+    gCoachInfo = AICoachBuild();
+    [gOpponentBoards writeToFile:[dir() stringByAppendingPathComponent:@"coach_opponents.plist"] atomically:YES];
+    AIToast([@"AI Coach: " stringByAppendingString:gCoachInfo]);
+}
 struct OcrBox { std::string text; CGRect box; };                // box tỉ lệ 0..1, gốc trái-trên
 static std::vector<OcrBox> ocrFrame(const cv::Mat &m) {         // đọc toàn bộ chữ trên khung hình kèm vị trí
     __block std::vector<OcrBox> out; if (m.empty()) return out;
@@ -611,14 +738,15 @@ static std::vector<OcrBox> ocrFrame(const cv::Mat &m) {         // đọc toàn 
 }
 static CGRect padRect(CGRect b, double dx, double dy) { return CGRectIntersection(CGRectInset(b, -dx, -dy), CGRectMake(0, 0, 1, 1)); }
 static BOOL gHudStageOK = NO, gHudLvOK = NO, gHudHpOK = NO; static double gAINextFull = 0;
+static void AICoachReset(void);
 static void AIApplyStage(int a, int b) {
     if (a == gStageMaj && b == gStageMin) return;
-    if (a < gStageMaj) { gOwned.clear(); gAIComp = @""; gHp = -1; gLevel = 0; }   // quay về chặng đầu = ván mới
+    if (a < gStageMaj) { gOwned.clear(); gAIComp = @""; gHp = -1; gLevel = 0; AICoachReset(); }   // quay về chặng đầu = ván mới
     gStageMaj = a; gStageMin = b; gBuysAtStage = gBuys; gAIp = AIWinEstimate(); gAIFloor = AIFloorCalc(); AILog(); AIPickComp(); gSellDue = gAISell && a >= 2;
 }
 // Tự tìm vòng đấu, cấp, máu trên toàn khung hình: không cần bấm Dò, không phụ thuộc toạ độ cố định
 static void AIAutoHud(void) {
-    cv::Mat m; gHudStageOK = gHudLvOK = gHudHpOK = NO; if (!grab(CGRectMake(0, 0, 1, 1), m)) return;
+    cv::Mat m; if (!grab(CGRectMake(0, 0, 1, 1), m)) return;
     std::vector<OcrBox> bx = ocrFrame(m);
     static NSRegularExpression *rs, *rl;
     if (!rs) { rs = [NSRegularExpression regularExpressionWithPattern:@"^\\s*([1-9])\\s*[-–—~:.]\\s*([1-7])\\s*$" options:0 error:nil]; rl = [NSRegularExpression regularExpressionWithPattern:@"(?i)(cấp|cap|lv|lvl|level)\\.?\\s*([0-9]{1,2})" options:0 error:nil]; }
@@ -626,10 +754,10 @@ static void AIAutoHud(void) {
     for (auto &o : bx) {
         NSString *t = [NSString stringWithUTF8String:o.text.c_str()]; if (!t) continue; CGRect b = o.box; NSRange all = NSMakeRange(0, t.length);
         int a, c;
-        if (b.origin.y < 0.2 && [rs firstMatchInString:t options:0 range:all] && parseStage(t, &a, &c)) { gStageROI = padRect(b, 0.01, 0.006); AIApplyStage(a, c); gHudStageOK = YES; continue; }
+        if (b.origin.y < 0.2 && parseStage(t, &a, &c)) { AIApplyStage(a, c); gHudStageOK = YES; continue; }
         NSTextCheckingResult *mm = [rl firstMatchInString:t options:0 range:all];
-        if (mm) { int v = [t substringWithRange:[mm rangeAtIndex:2]].intValue; if (v >= 1 && v <= 10) { gLevel = v; gLevelROI = padRect(b, 0.01, 0.006); gHudLvOK = YES; } continue; }
-        if (b.origin.x > 0.86 && b.origin.y > 0.08 && b.origin.y < 0.92) {                    // danh sách người chơi bên phải: các số 0..100
+        if (mm) { int v = [t substringWithRange:[mm rangeAtIndex:2]].intValue; if (v >= 1 && v <= 10) { gLevel = v; gHudLvOK = YES; } continue; }
+        if (b.origin.x > 0.82 && b.origin.y > 0.08 && b.origin.y < 0.92) {                    // danh sách người chơi bên phải: các số 0..100
             NSString *tr = [t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
             NSString *dg = [[tr componentsSeparatedByCharactersInSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet] componentsJoinedByString:@""];
             if (dg.length && dg.length <= 3 && [dg isEqualToString:tr] && dg.intValue <= 100) nums.push_back({dg.intValue, b});
@@ -651,22 +779,13 @@ static void AIAutoHud(void) {
 static void AISense(void) {                                    // đọc HUD mỗi ~1.5 giây (OCR khá tốn nên không đọc mỗi vòng quét)
     if (now_() < gAINextSense) return; gAINextSense = now_() + 1.5;
     if (now_() >= gAINextFull) { gAINextFull = now_() + 3.0; AIAutoHud(); }     // đọc toàn khung hình mỗi 3 giây
-    int a, b;                                                                      // dự phòng: nếu quét toàn khung hình không thấy thì đọc vùng cố định
-    if (!gHudStageOK && parseStage(hudText(gStageROI, 3, NO), &a, &b)) AIApplyStage(a, b);
-    if (!gHudLvOK) { int lv = firstInt(hudText(gLevelROI, 3, NO), 1, 10); if (lv > 0) gLevel = lv; }
-    if (!gHudHpOK) { int hp = firstInt(hudText(gHpROI, 3, NO), 0, 100); if (hp >= 0) gHp = hp; }
+    int gold = readGold();
+    if (gold >= 0 && gold < 999) gGold = gold;
     gAIp = AIWinEstimate(); gAIFloor = AIFloorCalc();
-    gAIInfo = gStageMaj ? [NSString stringWithFormat:@"Vòng %d-%d · Cấp %@ · Máu %@ · Thắng ước lượng %@ · Giữ ≥ %d vàng", gStageMaj, gStageMin, gLevel > 0 ? @(gLevel).stringValue : @"?", gHp >= 0 ? @(gHp).stringValue : @"?", gAIp >= 0 ? [NSString stringWithFormat:@"~%.0f%%", gAIp * 100] : @"?", gAIFloor]
+    gAIInfo = gStageMaj ? [NSString stringWithFormat:@"Vòng %d-%d · Cấp %@ · Máu %@ · Vàng %@ · Thắng ước lượng %@ · Giữ ≥ %d vàng", gStageMaj, gStageMin, gLevel > 0 ? @(gLevel).stringValue : @"?", gHp >= 0 ? @(gHp).stringValue : @"?", gGold >= 0 ? @(gGold).stringValue : @"?", gAIp >= 0 ? [NSString stringWithFormat:@"~%.0f%%", gAIp * 100] : @"?", gAIFloor]
                         : [NSString stringWithFormat:@"AI đang tự tìm vòng đấu, cấp và máu trên màn hình... (đang dùng mốc vàng thủ công) %@", gGrabWhy.length ? [@"Lỗi đọc màn hình: " stringByAppendingString:gGrabWhy] : @""];
     if (gAIComp.length) gAIInfo = [gAIInfo stringByAppendingFormat:@" · Đội hình: %@", gAIComp];
     if (gMetaInfo.length) gAIInfo = [gAIInfo stringByAppendingFormat:@"\n%@", gMetaInfo];
-}
-static NSString *AIProbe(void) {                               // đọc thử một lần và lưu ảnh từng vùng để chỉnh toạ độ
-    struct { CGRect r; const char *n; } z[3] = { {gStageROI, "hud_stage"}, {gLevelROI, "hud_level"}, {gHpROI, "hud_hp"} };
-    for (auto &q : z) { cv::Mat m; if (grab(q.r, m)) cv::imwrite([dir() stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.png", q.n]].UTF8String, m); }
-    int a = 0, b = 0; BOOL st = parseStage(hudText(gStageROI, 3, NO), &a, &b);
-    int lv = firstInt(hudText(gLevelROI, 3, NO), 1, 10), hp = firstInt(hudText(gHpROI, 3, NO), 0, 100), g = readGold();
-    return [NSString stringWithFormat:@"Vòng %@ · Cấp %@ · Máu %@ · Vàng %@", st ? [NSString stringWithFormat:@"%d-%d", a, b] : @"?", lv > 0 ? @(lv).stringValue : @"?", hp >= 0 ? @(hp).stringValue : @"?", g == 999 ? @"?" : @(g).stringValue];
 }
 
 
@@ -685,7 +804,19 @@ static std::map<Class, IMP> gbCsfOrig;
 static int gbThermal(void) {
     switch (NSProcessInfo.processInfo.thermalState) { case NSProcessInfoThermalStateFair: return 1; case NSProcessInfoThermalStateSerious: return 2; case NSProcessInfoThermalStateCritical: return 3; default: return 0; }
 }
-static int gbEffFps(void) { int f = gbFps; if (!gbAdaptive) return f; int t = gbThermal(); if (t >= 2) return 30; if (t == 1 && (f == 0 || f > 60)) return 60; return f; }
+static int gbEffFps(void) {
+    int f = gbFps;
+    int t = gbThermal();
+    if (gbAuto) {
+        if (t >= 3) f = MIN(f > 0 ? f : 60, 30);
+        else if (t == 2) f = MIN(f > 0 ? f : 60, 60);
+        else if (f == 0) f = MIN(120, (int)UIScreen.mainScreen.maximumFramesPerSecond);
+    }
+    if (!gbAdaptive) return f;
+    if (t >= 2) return 30;
+    if (t == 1 && (f == 0 || f > 60)) return 60;
+    return f;
+}
 static double gbEffScale(void) {
     double v = gbDRS ? MIN(gbScale, gbDrsScale) : gbScale;
     if (gbAdaptive) { int t = gbThermal(); if (t >= 3) v = MIN(v, 0.70); else if (t == 2) v = MIN(v, 0.85); }
@@ -727,7 +858,7 @@ static void gbApplyFps(void) {
 static void gb_setCSF(UIView *self, SEL _cmd, CGFloat v) {
     IMP o = nil; for (Class c = object_getClass(self); c && !o; c = class_getSuperclass(c)) { auto it = gbCsfOrig.find(c); if (it != gbCsfOrig.end()) o = it->second; }
     if (!o) return;
-    if (self == gbRV && gbCsfActive) { gbBaseCSF = v; v = MAX(1.0, v * gbEffScale()); }   // engine đặt hệ số mới: nhân thêm hệ số của mình
+    if (self == gbRV && gbCsfActive) v = MAX(1.0, gbBaseCSF * gbEffScale());
     ((void (*)(id, SEL, CGFloat))o)(self, _cmd, v);
 }
 static void gbInstallCSF(Class c) {
@@ -741,11 +872,15 @@ static void gbWalk(UIView *v, UIView **best, CGFloat *ba) {
     for (UIView *x in v.subviews) gbWalk(x, best, ba);
 }
 static void gbFindRV(void) {
-    if (gbRV && gbRV.window) return;
     UIView *best = nil; CGFloat ba = 0; for (UIWindow *w in UIApplication.sharedApplication.windows) gbWalk(w, &best, &ba);
     if (!best) return;
-    gbRV = best; gbML = (CAMetalLayer *)best.layer; gbRVName = NSStringFromClass(object_getClass(best));
-    gbBaseCSF = best.contentScaleFactor; gbBaseDrawable = gbML.drawableSize; gbInstallCSF(object_getClass(best));
+    if (best != gbRV) {
+        BOOL wasActive = gbCsfActive;
+        gbCsfActive = NO;
+        gbRV = best; gbML = (CAMetalLayer *)best.layer; gbRVName = NSStringFromClass(object_getClass(best));
+        gbBaseCSF = best.contentScaleFactor; gbBaseDrawable = gbML.drawableSize; gbInstallCSF(object_getClass(best));
+        gbCsfActive = wasActive;
+    }
 }
 static void gbSet(int mode, double sc) {
     if (mode == 1) { gbCsfActive = YES; [gbRV setContentScaleFactor:gbBaseCSF]; }              // đi qua hook nên tự nhân hệ số
@@ -787,17 +922,18 @@ static uint64_t gbDeepClean(void) {                              // thử nghi�
 // --- Chế độ nhanh ---
 static void gbPreset(int k) {
     switch (k) {
-        case 0: gbFps = 0;  gbScale = 1.0;  gbDRS = NO;  gbDim = NO; gbAdaptive = NO; break;      // Mượt
-        case 1: gbFps = 60; gbScale = 0.85; gbDRS = YES; gbDim = NO; gbAdaptive = YES; break;     // Cân bằng
-        case 2: gbFps = 30; gbScale = 0.75; gbDRS = YES; gbDim = YES; gbAdaptive = YES; break;    // Tiết kiệm
-        default: gbFps = 30; gbScale = 0.70; gbDRS = YES; gbDim = YES; gbAdaptive = YES; gbBuf2 = YES; gbClean = YES; gbAwake = YES; break;   // AFK siêu nhẹ
+        case 0: gbFps = 0;  gbScale = 1.0;  gbDRS = YES; gbDim = NO; gbAdaptive = YES; gbAuto = YES; gbAwake = YES; break;
+        case 1: gbFps = 60; gbScale = 0.90; gbDRS = YES; gbDim = NO; gbAdaptive = YES; gbAuto = YES; gbAwake = YES; break;
+        case 2: gbFps = 30; gbScale = 0.75; gbDRS = YES; gbDim = YES; gbAdaptive = YES; gbAuto = YES; gbBuf2 = YES; gbClean = YES; gbAwake = YES; break;
+        default: gbFps = 30; gbScale = 0.70; gbDRS = YES; gbDim = YES; gbAdaptive = YES; gbAuto = YES; gbBuf2 = YES; gbClean = YES; gbAwake = YES; break;
     }
     gbDrsScale = 1.0; gbApplyAll(); SaveSoon();
 }
 // --- Vòng 0.5 giây ---
 static void gbTickCore(void) {
-    static double lastT = 0, lastChange = 0; static uint64_t lastN = 0; static int cnt = 0;
+    static double lastT = 0, lastChange = 0, lastAutoChange = 0, lastFind = 0; static uint64_t lastN = 0; static int cnt = 0, lowFpsTicks = 0;
     double t = now_(); uint64_t n = gbFrames.load();
+    if (t - lastFind > 5.0) { lastFind = t; gbFindRV(); }
     if (lastT == 0) { lastT = t; lastN = n; }
     else if (t - lastT >= 0.4) { gbFpsNow = (int)lround((double)(n - lastN) / (t - lastT)); lastT = t; lastN = n; gbHist[gbHistI] = gbFpsNow; gbHistI = (gbHistI + 1) % 120; if (gbHistN < 120) gbHistN++; }
     if (gbAwake) UIApplication.sharedApplication.idleTimerDisabled = YES;
@@ -805,9 +941,30 @@ static void gbTickCore(void) {
     BOOL wantDim = gbDim && (gBuyOn || gRollOn);                    // bot đang chạy: hạ độ sáng màn hình để bớt nóng và hao pin
     if (wantDim && gbBrightSaved < 0) { gbBrightSaved = UIScreen.mainScreen.brightness; UIScreen.mainScreen.brightness = MIN(gbBrightSaved, 0.25); }
     else if (!wantDim && gbBrightSaved >= 0) { UIScreen.mainScreen.brightness = gbBrightSaved; gbBrightSaved = -1; }
-    // DRS: tự cân độ phân giải theo FPS đo được (mục tiêu = FPS ổn định cao nhất trong 60 giây gần đây)
+    // Tự tối ưu đa lớp: thay đổi FPS/bộ đệm/độ phân giải theo tải thực tế và nhiệt độ
+    if (gbAuto && gbHistN >= 8 && t - lastAutoChange > 3.0) {
+        int target = gbEffFps();
+        if (target <= 0) target = MIN(120, (int)UIScreen.mainScreen.maximumFramesPerSecond);
+        double cur = 0; for (int k = 0; k < 8; k++) cur += gbHist[(gbHistI - 1 - k + 240) % 120]; cur /= 8;
+        int thermal = gbThermal();
+        if (cur < target * 0.82 || thermal >= 2) {
+            lowFpsTicks++;
+            if (gbDrsScale > 0.55) {
+                gbDrsScale = MAX(0.55, gbDrsScale - (thermal >= 3 ? 0.10 : 0.05));
+                gbBuf2 = YES; gbApplyBuf(); gbApplyScale(); lowFpsTicks = 0; lastAutoChange = t;
+            }
+            if (lowFpsTicks >= 4) { gbCleanMem(); gbBuf2 = YES; gbApplyBuf(); lowFpsTicks = 0; }
+        } else if (cur >= target * 0.96 && thermal == 0) {
+            lowFpsTicks = 0;
+            if (gbDrsScale < gbScale && t - lastAutoChange > 10) {
+                gbDrsScale = MIN(gbScale, gbDrsScale + 0.05);
+                gbApplyScale(); lastAutoChange = t;
+            }
+        } else lowFpsTicks = 0;
+    }
+    // DRS: tự cân độ phân giải theo FPS đo được
     if (!gbDRS) { gbDrsScale = 1.0; }
-    else if (gbMode > 0 && gbHistN >= 24 && !gbProbing) {
+    else if (!gbAuto && gbMode > 0 && gbHistN >= 24 && !gbProbing) {
         std::vector<int> v(gbHist, gbHist + gbHistN); std::sort(v.begin(), v.end()); double target = v[(size_t)(v.size() * 0.9)]; if (gbFps > 0) target = MIN(target, (double)gbFps);
         double cur = 0; for (int k = 0; k < 6; k++) cur += gbHist[(gbHistI - 1 - k + 240) % 120]; cur /= 6;
         if (cur >= 15 && t - lastChange > 4) {
@@ -858,6 +1015,7 @@ static int scanAndBuy(void) {
         if (ok) {
             tapNorm(CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)));
             gBusyUntil[i] = now_() + 0.4; bought++; gBuys++; if (bn) gOwned[bn.UTF8String]++;
+            if (gAIAuto) AIPickComp();
             NSLog(@"[AutoTFT] buy %@ slot %zu score %.2f", bn, i, best);
         }
     }
@@ -900,13 +1058,19 @@ static void loop(void) {
     while (1) {
         if (gLicOK && gLicExp > 0 && gLicExp < (long long)NSDate.date.timeIntervalSince1970) gLicOK = NO;   // hết hạn giữa chừng
         if (!gLicOK) { usleep(300000); continue; }                                   // chưa có key hợp lệ thì không làm gì
+        if (gCoachNow) { gCoachNow = NO; @autoreleasepool { AICoachScan(NO); } continue; }
         if (gSellNow || gProbeBench) { BOOL pr = gProbeBench; gSellNow = NO; gProbeBench = NO; @autoreleasepool { AISellSweep(pr); } continue; }   // chạy ở luồng nền vì tap giả dùng dispatch_sync lên main
         if (gCollect) { @autoreleasepool { collectScan(); } }
-        BOOL active = gBuyOn || gRollOn;
-        if (!active || (!gChamps.count && !gCollect)) { usleep(gCollect ? 250000 : 100000); continue; }
+        BOOL active = gBuyOn || gRollOn || gAI || gAISell || gAIAuto || gCoach;
+        if (!active || (!gChamps.count && !gCollect && !gAI && !gAISell && !gAIAuto && !gCoach)) { usleep(gCollect ? 250000 : 100000); continue; }
         BOOL acted = NO;
         @autoreleasepool {
             if (gAI) AISense();
+            if (gCoach && gStageMaj >= 2 && now_() >= gCoachNext) {
+                gCoachNext = now_() + 20.0;
+                AICoachScan(YES);
+                acted = YES;
+            }
             if (gSellDue && gAISell) { gSellDue = NO; AISellSweep(NO); acted = YES; }
             if (gBuyOn && scanAndBuy() > 0) acted = YES;
             if (gRollOn && now_() >= gNextReroll) {
@@ -938,7 +1102,7 @@ static void saveConfig(void) {
     if (!gCfg) return;
     gCfg[@"champions"] = gChamps ?: @[];
     gCfg[@"threshold"] = @(gThreshold); gCfg[@"sleep"] = @(gSleep); gCfg[@"rerollCooldown"] = @(gRerollCD);
-    gCfg[@"economy"] = @(gEconomy); gCfg[@"minGold"] = @(gMinGold); gCfg[@"season"] = gSeason; gCfg[@"rerollDetect"] = @(gRerollDetect); gCfg[@"matchName"] = @(gMatchName); gCfg[@"ai"] = @(gAI); gCfg[@"aiRisk"] = @(gAIRisk); gCfg[@"aiSell"] = @(gAISell); gCfg[@"aiSellDry"] = @(gAIDry); gCfg[@"aiAuto"] = @(gAIAuto); gCfg[@"gbFps"] = @(gbFps); gCfg[@"gbScale"] = @(gbScale); gCfg[@"gbAdaptive"] = @(gbAdaptive); gCfg[@"gbAwake"] = @(gbAwake); gCfg[@"gbClean"] = @(gbClean); gCfg[@"gbShowFps"] = @(gbShowFps); gCfg[@"gbDRS"] = @(gbDRS); gCfg[@"gbBuf2"] = @(gbBuf2); gCfg[@"gbDim"] = @(gbDim);
+    gCfg[@"economy"] = @(gEconomy); gCfg[@"minGold"] = @(gMinGold); gCfg[@"season"] = gSeason; gCfg[@"rerollDetect"] = @(gRerollDetect); gCfg[@"matchName"] = @(gMatchName); gCfg[@"ai"] = @(gAI); gCfg[@"aiRisk"] = @(gAIRisk); gCfg[@"aiSell"] = @(gAISell); gCfg[@"aiSellDry"] = @(gAIDry); gCfg[@"aiAuto"] = @(gAIAuto); gCfg[@"aiCoach"] = @(gCoach); gCfg[@"gbFps"] = @(gbFps); gCfg[@"gbScale"] = @(gbScale); gCfg[@"gbAdaptive"] = @(gbAdaptive); gCfg[@"gbAwake"] = @(gbAwake); gCfg[@"gbClean"] = @(gbClean); gCfg[@"gbShowFps"] = @(gbShowFps); gCfg[@"gbDRS"] = @(gbDRS); gCfg[@"gbBuf2"] = @(gbBuf2); gCfg[@"gbDim"] = @(gbDim); gCfg[@"gbAuto"] = @(gbAuto);
     [[NSJSONSerialization dataWithJSONObject:gCfg options:NSJSONWritingPrettyPrinted error:nil] writeToFile:[dir() stringByAppendingPathComponent:@"config.json"] atomically:YES];
 }
 static int gSaveGen = 0;
@@ -1050,7 +1214,7 @@ static void snap(void) {                                     // lưu frame để
 static CGFloat gW = 360, gH = 226;
 #define kW gW
 #define kH gH
-static BOOL gExpanded = NO, gPick = NO, gWebLoaded = NO, gSaveMode = NO;
+static BOOL gExpanded = NO, gPick = NO, gWebLoaded = NO, gSaveMode = NO, gMinimized = NO;
 static NSString *gSaveFor;
 static CGPoint sPrevOrigin;
 @interface ATMenu : NSObject
@@ -1070,21 +1234,41 @@ static UILabel *gChipGold, *gChipRoll, *gChipBuy, *gToast;
 static UILabel *L(NSString *t, CGFloat sz, UIColor *c, UIFontWeight w) {
     UILabel *l = [UILabel new]; l.text = t; l.font = [UIFont systemFontOfSize:sz weight:w]; l.textColor = c; l.numberOfLines = 0; return l;
 }
+static void LiquidPress(UIButton *b) {
+    __weak UIButton *wb = b;
+    [b addAction:[UIAction actionWithHandler:^(UIAction *a) {
+        [UIView animateWithDuration:0.10 delay:0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseOut animations:^{
+            wb.transform = CGAffineTransformMakeScale(0.94, 0.94); wb.alpha = 0.82;
+        } completion:nil];
+    }] forControlEvents:UIControlEventTouchDown];
+    UIControlEvents evs[] = { UIControlEventTouchUpInside, UIControlEventTouchUpOutside, UIControlEventTouchCancel, UIControlEventTouchDragExit };
+    for (NSUInteger i = 0; i < 4; i++) {
+        UIControlEvents ev = evs[i];
+        [b addAction:[UIAction actionWithHandler:^(UIAction *a) {
+            [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseOut animations:^{
+                wb.transform = CGAffineTransformIdentity; wb.alpha = 1.0;
+            } completion:nil];
+        }] forControlEvents:ev];
+    }
+}
 static UIButton *Pill(NSString *t, UIColor *c, void (^act)(void)) {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     [b setTitle:t forState:UIControlStateNormal]; [b setTitleColor:c forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
-    b.layer.cornerRadius = 8; b.layer.borderWidth = 1; b.layer.borderColor = c.CGColor;
-    b.contentEdgeInsets = UIEdgeInsetsMake(4, 10, 4, 10);
+    b.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+    b.backgroundColor = [c colorWithAlphaComponent:0.10];
+    b.layer.cornerRadius = 8; b.layer.borderWidth = 0.8; b.layer.borderColor = [c colorWithAlphaComponent:0.55].CGColor;
+    b.contentEdgeInsets = UIEdgeInsetsMake(5, 11, 5, 11);
     [b setContentHuggingPriority:1000 forAxis:UILayoutConstraintAxisHorizontal];
     [b addAction:[UIAction actionWithHandler:^(UIAction *a) { act(); }] forControlEvents:UIControlEventTouchUpInside];
+    LiquidPress(b);
     return b;
 }
 static UIStackView *VStack(CGFloat sp) { UIStackView *s = [UIStackView new]; s.axis = UILayoutConstraintAxisVertical; s.spacing = sp; return s; }
 static UIStackView *HStack(CGFloat sp) { UIStackView *s = [UIStackView new]; s.axis = UILayoutConstraintAxisHorizontal; s.spacing = sp; s.alignment = UIStackViewAlignmentCenter; return s; }
 static UIView *Card(UIView *inner) {
-    UIView *c = [UIView new]; c.backgroundColor = HEX(0x1b2232); c.layer.cornerRadius = 10;
-    c.layer.borderWidth = 0.5; c.layer.borderColor = HEX(0x2c364a).CGColor;
+    UIView *c = [UIView new]; c.backgroundColor = [HEX(0x20293a) colorWithAlphaComponent:0.72]; c.layer.cornerRadius = 14;
+    c.layer.borderWidth = 0.8; c.layer.borderColor = [UIColor.whiteColor colorWithAlphaComponent:0.12].CGColor;
+    c.layer.shadowColor = UIColor.blackColor.CGColor; c.layer.shadowOpacity = 0.24; c.layer.shadowRadius = 8; c.layer.shadowOffset = CGSizeMake(0, 3);
     inner.translatesAutoresizingMaskIntoConstraints = NO; [c addSubview:inner];
     [NSLayoutConstraint activateConstraints:@[
         [inner.topAnchor constraintEqualToAnchor:c.topAnchor constant:8], [inner.bottomAnchor constraintEqualToAnchor:c.bottomAnchor constant:-8],
@@ -1267,6 +1451,7 @@ static UIButton *Chip(NSString *name, int cost, BOOL on, void (^act)(void)) {
     b.layer.cornerRadius = 7; b.layer.borderWidth = 1; b.layer.borderColor = c.CGColor; b.backgroundColor = on ? c : UIColor.clearColor; b.layer.shouldRasterize = YES; b.layer.rasterizationScale = UIScreen.mainScreen.scale;
     b.contentEdgeInsets = UIEdgeInsetsMake(3, 7, 3, 7); [b sizeToFit];
     [b addAction:[UIAction actionWithHandler:^(UIAction *a) { act(); }] forControlEvents:UIControlEventTouchUpInside];
+    LiquidPress(b);
     return b;
 }
 // View tự xuống dòng cho các chip
@@ -1294,10 +1479,26 @@ static void ApplyLayout(CGFloat W, CGFloat H) {
     gW = W; gH = H;
     CGRect f = gOverlay.frame; f.size = CGSizeMake(W, H); gOverlay.frame = f;
     gPanel.frame = CGRectMake(0, 0, W, H); gHeader.frame = CGRectMake(0, 0, W, 34);
+    if (gTabs) for (NSInteger i = 0; i < gTabs.count; i++) gTabs[i].frame = CGRectMake(6, 40 + i * 34, 76, 30);
     gChipGold.frame = CGRectMake(W - 222, 6, 62, 22); gChipRoll.frame = CGRectMake(W - 156, 6, 54, 22); gChipBuy.frame = CGRectMake(W - 98, 6, 58, 22);
-    gMinBtn.frame = CGRectMake(W - 36, 6, 28, 22); gFold.frame = CGRectMake(6, H - 36, 76, 28);
+    gMinBtn.frame = CGRectMake(W - 36, 6, 28, 22);
+    if (gFold) {
+        gFold.hidden = NO;
+        gFold.frame = CGRectMake(6, H - 34, 76, 28);
+        gFold.userInteractionEnabled = YES;
+        [gFold setTitle:gMinimized ? @"Mở rộng" : @"Thu gọn" forState:UIControlStateNormal];
+        [gPanel bringSubviewToFront:gFold];
+    }
     gContent.frame = CGRectMake(88, 38, W - 94, H - 44);
     gToast.frame = CGRectMake(8, gContent.bounds.size.height - 26, gContent.bounds.size.width - 16, 22);
+    if (gPages) for (UIView *p in gPages) { p.frame = gContent.bounds; p.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight; [p setNeedsLayout]; }
+    if (gTeamPage) {
+        gTeamPage.frame = gContent.bounds;
+        if (gWeb) gWeb.frame = CGRectMake(0, 32, gContent.bounds.size.width, MAX(gContent.bounds.size.height - 32, 100));
+        if (gTeamList) gTeamList.frame = CGRectMake(0, 32, gContent.bounds.size.width, MAX(gContent.bounds.size.height - 32, 100));
+        if (gTraitList) gTraitList.frame = gTeamList.frame;
+    }
+    if (gLicView) gLicView.frame = CGRectMake(0, 34, W, H - 34);
 }
 static void ToggleExpand(void) {
     gExpanded = !gExpanded; CGRect f = gOverlay.frame;
@@ -1342,6 +1543,7 @@ static UIButton *Tile(NSString *name, int cost, BOOL on, void (^act)(void)) {
     [b addSubview:l];
     if (on) { UILabel *k = L(@"✓", 9, HEX(0x141a26), UIFontWeightBold); k.textAlignment = NSTextAlignmentCenter; k.backgroundColor = c; k.frame = CGRectMake(50, 0, 16, 13); k.userInteractionEnabled = NO; [b addSubview:k]; }
     [b addAction:[UIAction actionWithHandler:^(UIAction *a) { act(); }] forControlEvents:UIControlEventTouchUpInside];
+    LiquidPress(b);
     return b;
 }
 static NSString *gSelPic;
@@ -1552,8 +1754,15 @@ static UIView *BuildPage(NSInteger i) {
         UIStackView *ac = VStack(6);
         [ac addArrangedSubview:L(@"Ước lượng của AI", 13, HEX(0xf2f2f2), UIFontWeightMedium)];
         gAILabel = L(gAI ? (gAIInfo.length ? gAIInfo : @"Đang đọc...") : @"AI đang tắt", 10, HEX(0x8b94a7), UIFontWeightRegular); gAILabel.numberOfLines = 3; [ac addArrangedSubview:gAILabel];
+        UIStackView *coach = VStack(6);
+        [coach addArrangedSubview:L(@"AI Coach", 13, HEX(0xf2f2f2), UIFontWeightMedium)];
+        gCoachLabel = L(gCoach ? (gCoachInfo.length ? gCoachInfo : @"AI Coach đang chờ dữ liệu đối thủ.") : @"AI Coach đang tắt", 10, HEX(0x8b94a7), UIFontWeightRegular); gCoachLabel.numberOfLines = 5; [coach addArrangedSubview:gCoachLabel];
+        UIStackView *coachButtons = HStack(6);
+        [coachButtons addArrangedSubview:Pill(@"🎯 Meta + Shop + Đối thủ", HEX(0xe8b84a), ^{ gCoachNow = YES; Toast(@"Coach đang quét shop, board và đối thủ..."); })];
+        [coachButtons addArrangedSubview:[UIView new]]; [coach addArrangedSubview:coachButtons];
         UIStackView *ab = HStack(6);
-        [ab addArrangedSubview:Pill(@"🔍 Dò HUD", HEX(0x4ad6b0), ^{ Toast(AIProbe()); })]; [ab addArrangedSubview:[UIView new]]; [ac addArrangedSubview:ab];
+        [ab addArrangedSubview:L(@"Tự quét toàn màn hình · không cần toạ độ HUD", 10, HEX(0x8b94a7), UIFontWeightRegular)];
+        [ab addArrangedSubview:[UIView new]]; [ac addArrangedSubview:ab];
         UIStackView *ab2 = HStack(6);
         [ab2 addArrangedSubview:Pill(@"📦 Dò kho", HEX(0x4ad6b0), ^{ gProbeBench = YES; Toast(@"Đang dò kho..."); })];
         [ab2 addArrangedSubview:Pill(@"🗑 Quét & bán", HEX(0xe24b4a), ^{ gSellNow = YES; Toast(gAIDry ? @"Đang quét (chế độ thử)..." : @"Đang quét và bán..."); })];
@@ -1565,6 +1774,8 @@ static UIView *BuildPage(NSInteger i) {
             RowSwitch(@"AI xoay thông minh", @"Tự chọn mốc vàng giữ lại theo vòng, máu và ước lượng tỉ lệ thắng", gAI, ^(BOOL on) { gAI = on; gAINextSense = 0; saveConfig(); }),
             RowSlider(@"Phong cách AI (-1 an toàn, +1 liều)", -1, 1, gAIRisk, @"%.1f", ^(float v) { gAIRisk = v; SaveSoon(); }),
             Card(ac),
+            Card(coach),
+            RowSwitch(@"AI Coach phân tích đối thủ", @"Tự spectate và quét bảng đối thủ, so tranh tướng và đưa gợi ý pivot, econ, roll", gCoach, ^(BOOL on) { gCoach = on; gCoachNext = 0; if (on) gCoachInfo = @"AI Coach đang chờ dữ liệu đối thủ."; saveConfig(); }),
             RowSwitch(@"AI tự chọn đội hình", @"Chọn đội hình hợp nhất trong tab Mẫu theo tướng đã mua, rồi tự đưa tướng cần vào danh sách mua", gAIAuto, ^(BOOL on) { gAIAuto = on; saveConfig(); }),
             RowSwitch(@"AI tự bán tướng không cần", @"Mỗi vòng mới chạm từng ô kho, đọc tên và bán tướng không nằm trong danh sách mua", gAISell, ^(BOOL on) { gAISell = on; saveConfig(); }),
             RowSwitch(@"Chế độ thử (chưa bán thật)", @"Chỉ báo tướng sẽ bán, chưa bán. Tắt sau khi Dò kho đọc đúng tên.", gAIDry, ^(BOOL on) { gAIDry = on; saveConfig(); }),
@@ -1578,6 +1789,7 @@ static UIView *BuildPage(NSInteger i) {
     if (i == 1) return BuildBuyPage();
     if (i == 2) return BuildTeamPage();
     UIStackView *c = VStack(6);
+    [c insertArrangedSubview:L(@"⚙ Cài Đặt", 13, HEX(0xe8b84a), UIFontWeightSemibold) atIndex:0];
     [c addArrangedSubview:L(@"Công cụ căn chỉnh", 13, HEX(0xf2f2f2), UIFontWeightMedium)];
     if (!LicDev()) [c addArrangedSubview:Pill(@"Đổi key", HEX(0xe8b84a), ^{ gLicOK = NO; gBuyOn = NO; gRollOn = NO; LicShowLock(@"Nhập key mới"); })];
     [c addArrangedSubview:L(@"Chụp màn hình lưu toàn bộ khung hình ra Documents/AutoTFT/frame.png để chỉnh vùng cửa hàng và cắt ảnh tướng.", 10, HEX(0x8b94a7), UIFontWeightRegular)];
@@ -1597,6 +1809,7 @@ static UIView *BuildPage(NSInteger i) {
     NSArray *pn = @[@"Mượt", @"Cân bằng", @"Tiết kiệm", @"AFK nhẹ"];
     for (int k = 0; k < 4; k++) [pr addArrangedSubview:Chip(pn[k], 1 + (k % 4), NO, ^{ gbPreset(k); Toast([NSString stringWithFormat:@"Đã áp dụng: %@", pn[k]]); ReloadPage(3); })];
     [pr addArrangedSubview:[UIView new]]; [go addArrangedSubview:pr];
+    [go addArrangedSubview:RowSwitch(@"Tự tối ưu tối đa", @"Tự hạ nhiệt, giảm trễ và độ phân giải khi FPS tụt; tự nâng lại khi trận ổn định", gbAuto, ^(BOOL on) { gbAuto = on; gbDrsScale = 1.0; gbApplyAll(); SaveSoon(); ReloadPage(3); })];
     [go addArrangedSubview:L(@"FPS mục tiêu (ép cho vòng vẽ của game)", 10, HEX(0x8b94a7), UIFontWeightRegular)];
     UIStackView *fr = HStack(6); NSInteger mxfps = UIScreen.mainScreen.maximumFramesPerSecond;
     for (NSNumber *n in @[@0, @30, @60, @90, @120]) {
@@ -1663,6 +1876,8 @@ static void ShowTab(NSInteger i) {
     for (NSInteger k = 0; k < 4; k++) {
         gPages[k].hidden = (k != i); BOOL on = (k == i);
         gTabs[k].backgroundColor = on ? HEX(0x262f44) : UIColor.clearColor;
+        gTabs[k].layer.borderWidth = on ? 0.7 : 0;
+        gTabs[k].layer.borderColor = on ? HEX(0xe8b84a).CGColor : UIColor.clearColor.CGColor;
         [gTabs[k] setTitleColor:on ? HEX(0xf2f2f2) : HEX(0x8b94a7) forState:UIControlStateNormal];
     }
     if (i == 2) {
@@ -1685,7 +1900,7 @@ static void ReloadPage(NSInteger k) {                          // chỉ dựng l
     if (k < 0 || k > 3 || gRlPending[k]) return; gRlPending[k] = YES;
     dispatch_async(dispatch_get_main_queue(), ^{ gRlPending[k] = NO; ReloadNow(k); });
 }
-static void UpdateCap(void) { gCapWanted = gBuyOn || gRollOn || gCollect || gbProbing || (gPanel && !gPanel.hidden); }   // chỉ bật chụp khung hình khi cần
+static void UpdateCap(void) { gCapWanted = gBuyOn || gRollOn || gCollect || gCoach || gCoachNow || gbProbing || (gPanel && !gPanel.hidden); }   // chỉ bật chụp khung hình khi cần
 static void Reload(void) {
     for (NSInteger k = 0; k < 4; k++) {
         UIView *old = gPages[k]; CGPoint off = CGPointZero;
@@ -1701,14 +1916,32 @@ static void Reload(void) {
 @implementation ATMenu
 static CGPoint sStartOrigin, sStartScreen;
 + (void)pan:(UIPanGestureRecognizer *)g {
-    CGPoint loc = [g locationInView:nil], o = gOverlay.frame.origin, scr = CGPointMake(o.x + loc.x, o.y + loc.y);
-    if (g.state == UIGestureRecognizerStateBegan) { sStartOrigin = o; sStartScreen = scr; return; }
-    CGRect f = gOverlay.frame; f.origin = CGPointMake(sStartOrigin.x + scr.x - sStartScreen.x, sStartOrigin.y + scr.y - sStartScreen.y);
+    CGRect sf = UIScreen.mainScreen.bounds;
+    CGRect f0 = gOverlay.frame;
+    if (g.state == UIGestureRecognizerStateBegan) { sStartOrigin = f0.origin; sStartScreen = CGPointZero; }
+    CGPoint tr = [g translationInView:g.view];
+    CGFloat nx = sStartOrigin.x + tr.x;
+    CGFloat ny = sStartOrigin.y + tr.y;
+    CGFloat mx = MAX(0, sf.size.width - f0.size.width);
+    CGFloat my = MAX(0, sf.size.height - f0.size.height);
+    nx = MAX(0, MIN(mx, nx));
+    ny = MAX(0, MIN(my, ny));
+    CGRect f = gOverlay.frame;
+    f.origin = CGPointMake(nx, ny);
     gOverlay.frame = f;
 }
 + (void)collapse:(BOOL)c {
-    CGRect f = gOverlay.frame; f.size = c ? CGSizeMake(40, 40) : CGSizeMake(kW, kH); gOverlay.frame = f;
-    gPanel.hidden = c; gBubble.hidden = !c; UpdateCap();
+    CGRect f = gOverlay.frame;
+    f.size = c ? CGSizeMake(40, 40) : CGSizeMake(kW, kH);
+    gOverlay.frame = f;
+    gMinimized = c;
+    gPanel.hidden = c;
+    gBubble.hidden = !c;
+    gBubble.alpha = c ? 1.0 : 0.0;
+    gBubble.frame = CGRectMake(0, 0, 40, 40);
+    [gBubble.superview bringSubviewToFront:gBubble];
+    if (!c) ApplyLayout(kW, kH);
+    UpdateCap();
     if (c && gOverlay.isKeyWindow) for (UIWindow *w in UIApplication.sharedApplication.windows) if (w != gOverlay && !w.hidden) { [w makeKeyWindow]; break; }
 }
 + (void)webTap:(UITapGestureRecognizer *)g { if (!gOverlay.isKeyWindow) [gOverlay makeKeyWindow]; }
@@ -1718,6 +1951,7 @@ static CGPoint sStartOrigin, sStartScreen;
     [b setTitle:t forState:UIControlStateNormal]; b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft; b.contentEdgeInsets = UIEdgeInsetsMake(0, 10, 0, 0); b.layer.cornerRadius = 8;
     [b addAction:[UIAction actionWithHandler:^(UIAction *a) { ShowTab(i); }] forControlEvents:UIControlEventTouchUpInside];
+    LiquidPress(b);
     return b;
 }
 + (UILabel *)chip:(CGRect)f color:(UIColor *)c {
@@ -1733,8 +1967,12 @@ static CGPoint sStartOrigin, sStartScreen;
     gOverlay.frame = CGRectMake(24, 12, kW, kH);
 
     gPanel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kW, kH)];
-    gPanel.backgroundColor = [HEX(0x141a26) colorWithAlphaComponent:0.96]; gPanel.layer.cornerRadius = 14;
-    gPanel.layer.borderWidth = 0.5; gPanel.layer.borderColor = HEX(0x2c364a).CGColor; gPanel.clipsToBounds = YES;
+    gPanel.backgroundColor = [HEX(0x141a26) colorWithAlphaComponent:0.58]; gPanel.layer.cornerRadius = 14;
+    gPanel.layer.borderWidth = 0.8; gPanel.layer.borderColor = [UIColor.whiteColor colorWithAlphaComponent:0.16].CGColor; gPanel.clipsToBounds = YES;
+    UIBlurEffect *glass = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+    UIVisualEffectView *glassView = [[UIVisualEffectView alloc] initWithEffect:glass];
+    glassView.frame = gPanel.bounds; glassView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    glassView.alpha = 0.92; [gPanel addSubview:glassView];
     [vc.view addSubview:gPanel];
 
     gHeader = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kW, 34)];
@@ -1746,9 +1984,9 @@ static CGPoint sStartOrigin, sStartScreen;
         UIImageView *lv = [[UIImageView alloc] initWithImage:logo]; lv.frame = CGRectMake(10, 6, 22, 22); lv.contentMode = UIViewContentModeScaleAspectFill;
         lv.clipsToBounds = YES; lv.layer.cornerRadius = 11; lv.layer.borderWidth = 1; lv.layer.borderColor = HEX(0xe8b84a).CGColor; [gHeader addSubview:lv];
     }
-    gChipGold = [self chip:CGRectMake(138, 6, 62, 22) color:HEX(0xe8b84a)];
-    gChipRoll = [self chip:CGRectMake(204, 6, 54, 22) color:HEX(0xf2f2f2)];
-    gChipBuy  = [self chip:CGRectMake(262, 6, 58, 22) color:HEX(0x4ad6b0)];
+    gChipGold = [self chip:CGRectMake(kW - 222, 6, 62, 22) color:HEX(0xe8b84a)];
+    gChipRoll = [self chip:CGRectMake(kW - 156, 6, 54, 22) color:HEX(0xf2f2f2)];
+    gChipBuy  = [self chip:CGRectMake(kW - 98, 6, 58, 22) color:HEX(0x4ad6b0)];
     for (UIView *v in @[gChipGold, gChipRoll, gChipBuy]) [gHeader addSubview:v];
     UIButton *mn = gMinBtn = Pill(@"–", HEX(0x8b94a7), ^{ [ATMenu collapse:YES]; }); mn.frame = CGRectMake(kW - 36, 6, 28, 22); mn.contentEdgeInsets = UIEdgeInsetsZero;
     [gHeader addSubview:mn];
@@ -1768,17 +2006,31 @@ static CGPoint sStartOrigin, sStartScreen;
     gToast = L(@"", 11, HEX(0x141a26), UIFontWeightMedium); gToast.numberOfLines = 1; gToast.backgroundColor = HEX(0xe8b84a);
     gToast.layer.cornerRadius = 8; gToast.clipsToBounds = YES; gToast.hidden = YES; gToast.frame = CGRectMake(8, gContent.bounds.size.height - 26, gContent.bounds.size.width - 16, 22);
     gToast.textAlignment = NSTextAlignmentCenter; [gContent addSubview:gToast];
-    ShowTab(1);
+    ShowTab(0);
     if (!LicDev()) LicBuildView(gPanel, 34);          // phủ màn hình nhập key cho tới khi key hợp lệ
 
-    gBubble = [UIButton buttonWithType:UIButtonTypeCustom]; gBubble.frame = CGRectMake(0, 0, 40, 40); gBubble.hidden = YES;
-    gBubble.backgroundColor = HEX(0xe8b84a); gBubble.layer.cornerRadius = 20; gBubble.clipsToBounds = YES;
-    UIImage *bl = TplImage(@"_logo");
-    if (bl) { [gBubble setBackgroundImage:bl forState:UIControlStateNormal]; gBubble.layer.borderWidth = 2; gBubble.layer.borderColor = HEX(0xe8b84a).CGColor; }   // logo menu khi thu gọn
-    else { [gBubble setTitle:@"T" forState:UIControlStateNormal]; [gBubble setTitleColor:HEX(0x141a26) forState:UIControlStateNormal]; gBubble.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold]; }
+    gBubble = [UIButton buttonWithType:UIButtonTypeCustom];
+    gBubble.frame = CGRectMake(0, 0, 40, 40);
+    gBubble.hidden = YES;
+    gBubble.backgroundColor = HEX(0xe8b84a);
+    gBubble.layer.cornerRadius = 20;
+    gBubble.layer.borderWidth = 2;
+    gBubble.layer.borderColor = HEX(0xe8b84a).CGColor;
+    gBubble.clipsToBounds = YES;
+    UIImage *bubbleImage = TplImage(@"_logo");
+    if (bubbleImage) {
+        UIImageView *bubbleLogo = [[UIImageView alloc] initWithImage:bubbleImage];
+        bubbleLogo.frame = CGRectMake(2, 2, 36, 36);
+        bubbleLogo.contentMode = UIViewContentModeScaleAspectFill;
+        bubbleLogo.clipsToBounds = YES;
+        bubbleLogo.layer.cornerRadius = 18;
+        bubbleLogo.userInteractionEnabled = NO;
+        [gBubble addSubview:bubbleLogo];
+    }
     [gBubble addAction:[UIAction actionWithHandler:^(UIAction *a) { [ATMenu collapse:NO]; }] forControlEvents:UIControlEventTouchUpInside];
     [gBubble addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(pan:)]];
     [vc.view addSubview:gBubble];
+
 
     gOverlay.hidden = NO;       // không makeKey để không cướp focus của game
     [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
@@ -1791,6 +2043,7 @@ static CGPoint sStartOrigin, sStartScreen;
         if (![gChipRoll.text isEqualToString:b]) gChipRoll.text = b;
         if (![gChipBuy.text isEqualToString:c]) gChipBuy.text = c;
         if (gAILabel) { NSString *t = gAI ? (gAIInfo.length ? gAIInfo : @"Đang đọc...") : @"AI đang tắt"; if (![gAILabel.text isEqualToString:t]) gAILabel.text = t; }
+        if (gCoachLabel) { NSString *t = gCoach ? (gCoachInfo.length ? gCoachInfo : @"AI Coach đang chờ dữ liệu đối thủ.") : @"AI Coach đang tắt"; if (![gCoachLabel.text isEqualToString:t]) gCoachLabel.text = t; }
     }];
 }
 @end
